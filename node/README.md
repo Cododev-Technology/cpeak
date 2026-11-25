@@ -42,6 +42,7 @@ Cpeak started as an educational project, and now it's being used for production.
   - [Util Functions](#util-functions)
     - [serveStatic](#servestatic)
     - [parseJSON](#parsejson)
+    - [parseForm](#parseform)
     - [render](#render)
     - [cookieParser](#cookieparser)
     - [swagger](#swagger)
@@ -548,6 +549,7 @@ The list of utility functions as of now:
 
 - serveStatic
 - parseJSON
+- parseForm
 - render
 - cookieParser
 - swagger
@@ -609,6 +611,26 @@ server.route("put", "/api/user", (req, res) => {
   return res.status(201).json({ message: "Something was created..." });
 });
 ```
+
+#### parseForm
+
+With this middleware function, you can read `application/x-www-form-urlencoded` bodies, the format of HTML form submissions and OAuth token requests, from `req.body`:
+
+```javascript
+// Same limit option as parseJSON
+server.beforeEach(parseForm({ limit: 1024 * 1024 })); // default value is 1024 * 1024 (1MB)
+```
+
+```javascript
+// A <form method="post" action="/login"> with the fields email and password
+server.route("post", "/login", (req, res) => {
+  const { email, password } = req.body;
+
+  // rest of your logic...
+});
+```
+
+A field sent more than once, like checkboxes with the same name, becomes an array: `tag=a&tag=b` is `{ tag: ["a", "b"] }`. Bodies of other types are left alone, so you can use it next to `parseJSON`. A body over the limit is rejected with a 413 (`CPEAK_ERR_PAYLOAD_TOO_LARGE`).
 
 #### render
 

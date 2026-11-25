@@ -1,4 +1,5 @@
 import { parseJSON } from "./parseJSON";
+import { parseForm } from "./parseForm";
 import { serveStatic } from "./serveStatic";
 import { render } from "./render";
 import { swagger } from "./swagger";
@@ -9,6 +10,7 @@ import { cors } from "./cors";
 export {
   serveStatic,
   parseJSON,
+  parseForm,
   render,
   swagger,
   auth,

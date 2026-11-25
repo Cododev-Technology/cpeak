@@ -472,6 +472,7 @@ export class Cpeak {
 export {
   serveStatic,
   parseJSON,
+  parseForm,
   render,
   swagger,
   auth,
