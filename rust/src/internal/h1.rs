@@ -1,0 +1,1366 @@
+// Cpeak's own HTTP/1.1 connection: it reads the requests off the socket, hands them to the
+// handlers, and writes their responses back. It does what hyper's HTTP/1.1 server did for us,
+// for the requests that every app gets, and hands the rest (upgrades, like WebSockets) over to
+// hyper (see server::serve_requests).
+//
+// Why our own: what a connection costs while it waits. hyper keeps an 8KB read buffer and an
+// 8KB write buffer for every connection, for as long as it's open, so 10,000 idle keep-alive
+// connections take 160MB. Here a connection only has a buffer while it has something in it:
+// the read buffer is taken from the worker's spare ones when data comes in, and goes back once
+// the request is read, and the same goes for the write buffer once the response is out. An idle
+// connection is the socket and a few hundred bytes of state.
+//
+// It also does a bit less work per request than hyper does in our setup: the head of a request
+// is copied once (the header values point into that copy), and the responses that come out of
+// one read (pipelining) go out with one write.
+
+use std::cell::RefCell;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use bytes::Bytes;
+use http::header::{self, HeaderMap, HeaderName, HeaderValue};
+use http::{Method, Response, StatusCode, Version};
+use hyper::rt::{Read, ReadBuf, Write};
+
+use crate::internal::body::{BodyChannel, RequestBody};
+use crate::internal::header_maps;
+use crate::internal::server::{
+    handle_request, serve_requests, Handling, ResponseBody, ResponseSlot, Worker,
+};
+
+// The most headers a request can have, and the biggest its head can be. Past those, the client
+// gets a 431 Request Header Fields Too Large.
+const MAX_HEADERS: usize = 100;
+const MAX_HEAD_SIZE: usize = 64 * 1024;
+
+// The size of the buffers the connections read into and write from
+const BUFFER_SIZE: usize = 16 * 1024;
+
+// Once this much of the responses is waiting in the write buffer, it goes out before more is
+// added (a streamed body waits until the client takes it)
+const WRITE_HIGH_WATER_MARK: usize = 64 * 1024;
+
+// A piece of a body this big goes out as it is, after the write buffer, instead of being copied
+// into it
+const BIG_BODY: usize = 32 * 1024;
+
+// How much of an unread request body we read and throw away after the response, before we
+// give up on the connection and close it instead
+const MAX_DISCARDED_BODY: u64 = 1024 * 1024;
+
+// How long a chunk extension or the trailers of a chunked body can be
+const MAX_CHUNK_EXTRAS: usize = 16 * 1024;
+
+// The spare buffers of a worker thread
+thread_local! {
+    static SPARE_BUFFERS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+}
+
+// How many spare buffers a worker keeps, and how big one can be to be kept
+const MAX_SPARE_BUFFERS: usize = 32;
+const MAX_SPARE_BUFFER_SIZE: usize = 64 * 1024;
+
+fn take_buffer() -> Vec<u8> {
+    SPARE_BUFFERS
+        .try_with(|spare| spare.borrow_mut().pop())
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| Vec::with_capacity(BUFFER_SIZE))
+}
+
+fn give_back(mut buffer: Vec<u8>) {
+    if buffer.capacity() == 0 || buffer.capacity() > MAX_SPARE_BUFFER_SIZE {
+        return;
+    }
+    buffer.clear();
+    let _ = SPARE_BUFFERS.try_with(|spare| {
+        let mut spare = spare.borrow_mut();
+        if spare.len() < MAX_SPARE_BUFFERS {
+            spare.push(buffer);
+        }
+    });
+}
+
+// The Date header of the responses. The worker makes it again once a second (refresh_date(),
+// from the same task that ticks its clock), so a response doesn't have to ask for the time.
+thread_local! {
+    static DATE: RefCell<Option<[u8; 29]>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn refresh_date() {
+    let formatted = httpdate::fmt_http_date(std::time::SystemTime::now());
+    let _ = DATE.try_with(|date| {
+        if let (Ok(formatted), Ok(mut date)) = (
+            <[u8; 29]>::try_from(formatted.as_bytes()),
+            date.try_borrow_mut(),
+        ) {
+            *date = Some(formatted);
+        }
+    });
+}
+
+fn write_date(out: &mut Vec<u8>) {
+    let date = DATE.with(|date| *date.borrow());
+    let date = match date {
+        Some(date) => date,
+        None => {
+            refresh_date();
+            DATE.with(|date| date.borrow().unwrap_or([b' '; 29]))
+        }
+    };
+    out.extend_from_slice(b"date: ");
+    out.extend_from_slice(&date);
+    out.extend_from_slice(b"\r\n");
+}
+
+// How the body of a request is sent
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BodyLength {
+    None,
+    Known(u64),
+    Chunked,
+}
+
+// The head of a request, parsed
+struct Head {
+    method: Method,
+    url: String,
+    version: Version,
+    headers: HeaderMap,
+    accept_encoding: String,
+    body: BodyLength,
+    keep_alive: bool,
+    expect_continue: bool,
+    upgrade: bool,
+    // How many bytes the head took
+    size: usize,
+}
+
+enum Parsed {
+    Head(Head),
+    // Not all of the head is here yet
+    Partial,
+    // The head is wrong, with the status to answer it with
+    Invalid(u16),
+}
+
+fn parse_head(buffer: &[u8]) -> Parsed {
+    let mut raw_headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
+    let mut request = httparse::Request::new(&mut raw_headers);
+    let size = match request.parse(buffer) {
+        Ok(httparse::Status::Complete(size)) => size,
+        Ok(httparse::Status::Partial) => {
+            return if buffer.len() > MAX_HEAD_SIZE {
+                Parsed::Invalid(431)
+            } else {
+                Parsed::Partial
+            };
+        }
+        Err(httparse::Error::TooManyHeaders) => return Parsed::Invalid(431),
+        Err(_) => return Parsed::Invalid(400),
+    };
+    if size > MAX_HEAD_SIZE {
+        return Parsed::Invalid(431);
+    }
+
+    let (Some(method), Some(path), Some(version)) = (request.method, request.path, request.version)
+    else {
+        return Parsed::Invalid(400);
+    };
+    let Ok(method) = Method::from_bytes(method.as_bytes()) else {
+        return Parsed::Invalid(400);
+    };
+    // Anything but a path (an absolute URL, a CONNECT's authority, *) has to be a valid URI
+    if !path.starts_with('/') && http::Uri::try_from(path).is_err() {
+        return Parsed::Invalid(400);
+    }
+    let version = if version == 0 {
+        Version::HTTP_10
+    } else {
+        Version::HTTP_11
+    };
+
+    // One copy of the head for all the header values to point into
+    let head = Bytes::copy_from_slice(&buffer[..size]);
+    let start = buffer.as_ptr() as usize;
+
+    // A map that a request before this one gave back (see header_maps)
+    let mut headers = header_maps::take();
+    headers.reserve(request.headers.len());
+    let mut accept_encoding = String::new();
+    let mut content_length: Option<u64> = None;
+    let mut transfer_encoding = false;
+    let mut chunked = false;
+    let mut close = false;
+    let mut keep_alive_asked = false;
+    let mut upgrade_asked = false;
+    let mut has_upgrade = false;
+    let mut expect_continue = false;
+
+    for raw in request.headers.iter() {
+        let Ok(name) = HeaderName::from_bytes(raw.name.as_bytes()) else {
+            return Parsed::Invalid(400);
+        };
+        let offset = raw.value.as_ptr() as usize - start;
+        let bytes = &buffer[offset..offset + raw.value.len()];
+
+        if name == header::CONTENT_LENGTH {
+            // A list of the same length ("10, 10") is the same length
+            for part in bytes.split(|&byte| byte == b',') {
+                let Some(length) = parse_length(part) else {
+                    return Parsed::Invalid(400);
+                };
+                if content_length.is_some_and(|known| known != length) {
+                    return Parsed::Invalid(400);
+                }
+                content_length = Some(length);
+            }
+        } else if name == header::TRANSFER_ENCODING {
+            transfer_encoding = true;
+            // chunked has to be the last of the encodings
+            chunked = bytes
+                .rsplit(|&byte| byte == b',')
+                .next()
+                .is_some_and(|last| trim(last).eq_ignore_ascii_case(b"chunked"));
+        } else if name == header::CONNECTION {
+            for token in bytes.split(|&byte| byte == b',') {
+                let token = trim(token);
+                if token.eq_ignore_ascii_case(b"close") {
+                    close = true;
+                } else if token.eq_ignore_ascii_case(b"keep-alive") {
+                    keep_alive_asked = true;
+                } else if token.eq_ignore_ascii_case(b"upgrade") {
+                    upgrade_asked = true;
+                }
+            }
+        } else if name == header::UPGRADE {
+            has_upgrade = true;
+        } else if name == header::EXPECT {
+            expect_continue = trim(bytes).eq_ignore_ascii_case(b"100-continue");
+        } else if name == header::ACCEPT_ENCODING && accept_encoding.is_empty() {
+            accept_encoding = String::from_utf8_lossy(bytes).into_owned();
+        }
+
+        // SAFETY: httparse only lets through the bytes a header value can have
+        let value = unsafe {
+            HeaderValue::from_maybe_shared_unchecked(head.slice(offset..offset + raw.value.len()))
+        };
+        headers.append(name, value);
+    }
+
+    let body = if transfer_encoding {
+        // A request whose length can't be told for sure (an encoding without chunked at the
+        // end, chunked in HTTP/1.0, chunked next to a Content-Length) is the way requests get
+        // smuggled past a proxy, so it's refused
+        if !chunked || version == Version::HTTP_10 || content_length.is_some() {
+            return Parsed::Invalid(400);
+        }
+        BodyLength::Chunked
+    } else {
+        match content_length {
+            Some(0) | None => BodyLength::None,
+            Some(length) => BodyLength::Known(length),
+        }
+    };
+
+    let keep_alive = if version == Version::HTTP_11 {
+        !close
+    } else {
+        keep_alive_asked && !close
+    };
+
+    Parsed::Head(Head {
+        method,
+        url: path.to_owned(),
+        version,
+        headers,
+        accept_encoding,
+        body,
+        keep_alive,
+        expect_continue: expect_continue && version == Version::HTTP_11,
+        upgrade: upgrade_asked && has_upgrade,
+        size,
+    })
+}
+
+fn parse_length(bytes: &[u8]) -> Option<u64> {
+    let bytes = trim(bytes);
+    if bytes.is_empty() || bytes.len() > 19 {
+        return None;
+    }
+    let mut length: u64 = 0;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        length = length * 10 + u64::from(byte - b'0');
+    }
+    Some(length)
+}
+
+fn trim(mut bytes: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] = bytes {
+        bytes = rest;
+    }
+    while let [rest @ .., b' ' | b'\t'] = bytes {
+        bytes = rest;
+    }
+    bytes
+}
+
+// Reads a chunked body (Transfer-Encoding: chunked), a piece at a time
+#[derive(Debug)]
+enum Chunked {
+    Size { size: u64, digits: u8 },
+    // Spaces after the size
+    SizeSpace { size: u64 },
+    Extension { size: u64, seen: usize },
+    SizeLf { size: u64 },
+    Data { left: u64 },
+    DataCr,
+    DataLf,
+    // At the start of a trailer line, or of the empty line at the end
+    Trailer { seen: usize },
+    TrailerLine { seen: usize },
+    EndLf,
+    Done,
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+impl Chunked {
+    // Takes what it can of `input`, and gives back how much it took and the data it found
+    // (a range of `input`). Call again with the rest until it took everything or is done.
+    fn decode(&mut self, input: &[u8]) -> io::Result<(usize, Option<(usize, usize)>)> {
+        let mut at = 0;
+        while at < input.len() {
+            let byte = input[at];
+            match self {
+                Chunked::Size { size, digits } => {
+                    match byte {
+                        b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F' => {
+                            if *digits >= 16 {
+                                return Err(invalid("chunk size is too big"));
+                            }
+                            let digit = (byte as char).to_digit(16).unwrap_or(0) as u64;
+                            *size = *size * 16 + digit;
+                            *digits += 1;
+                        }
+                        _ if *digits == 0 => return Err(invalid("invalid chunk size")),
+                        b' ' | b'\t' => *self = Chunked::SizeSpace { size: *size },
+                        b';' => {
+                            *self = Chunked::Extension {
+                                size: *size,
+                                seen: 0,
+                            }
+                        }
+                        b'\r' => *self = Chunked::SizeLf { size: *size },
+                        _ => return Err(invalid("invalid chunk size")),
+                    }
+                    at += 1;
+                }
+                Chunked::SizeSpace { size } => {
+                    match byte {
+                        b' ' | b'\t' => {}
+                        b';' => {
+                            *self = Chunked::Extension {
+                                size: *size,
+                                seen: 0,
+                            }
+                        }
+                        b'\r' => *self = Chunked::SizeLf { size: *size },
+                        _ => return Err(invalid("invalid chunk size")),
+                    }
+                    at += 1;
+                }
+                Chunked::Extension { size, seen } => {
+                    match byte {
+                        b'\r' => *self = Chunked::SizeLf { size: *size },
+                        b'\n' => return Err(invalid("invalid chunk extension")),
+                        _ => {
+                            *seen += 1;
+                            if *seen > MAX_CHUNK_EXTRAS {
+                                return Err(invalid("chunk extensions are too long"));
+                            }
+                        }
+                    }
+                    at += 1;
+                }
+                Chunked::SizeLf { size } => {
+                    if byte != b'\n' {
+                        return Err(invalid("invalid chunk size line"));
+                    }
+                    *self = if *size == 0 {
+                        Chunked::Trailer { seen: 0 }
+                    } else {
+                        Chunked::Data { left: *size }
+                    };
+                    at += 1;
+                }
+                Chunked::Data { left } => {
+                    let take = (*left).min((input.len() - at) as u64) as usize;
+                    *left -= take as u64;
+                    if *left == 0 {
+                        *self = Chunked::DataCr;
+                    }
+                    return Ok((at + take, Some((at, at + take))));
+                }
+                Chunked::DataCr => {
+                    if byte != b'\r' {
+                        return Err(invalid("invalid chunk end"));
+                    }
+                    *self = Chunked::DataLf;
+                    at += 1;
+                }
+                Chunked::DataLf => {
+                    if byte != b'\n' {
+                        return Err(invalid("invalid chunk end"));
+                    }
+                    *self = Chunked::Size { size: 0, digits: 0 };
+                    at += 1;
+                }
+                Chunked::Trailer { seen } => {
+                    *self = if byte == b'\r' {
+                        Chunked::EndLf
+                    } else {
+                        Chunked::TrailerLine { seen: *seen + 1 }
+                    };
+                    at += 1;
+                }
+                Chunked::TrailerLine { seen } => {
+                    *seen += 1;
+                    if *seen > MAX_CHUNK_EXTRAS {
+                        return Err(invalid("trailers are too long"));
+                    }
+                    if byte == b'\n' {
+                        *self = Chunked::Trailer { seen: *seen };
+                    }
+                    at += 1;
+                }
+                Chunked::EndLf => {
+                    if byte != b'\n' {
+                        return Err(invalid("invalid chunked body end"));
+                    }
+                    *self = Chunked::Done;
+                    return Ok((at + 1, None));
+                }
+                Chunked::Done => return Ok((at, None)),
+            }
+        }
+        Ok((at, None))
+    }
+
+    fn is_done(&self) -> bool {
+        matches!(self, Chunked::Done)
+    }
+}
+
+// What's left to read of a request body
+enum Decoder {
+    Length(u64),
+    Chunked(Chunked),
+}
+
+impl Decoder {
+    fn is_done(&self) -> bool {
+        match self {
+            Decoder::Length(left) => *left == 0,
+            Decoder::Chunked(chunked) => chunked.is_done(),
+        }
+    }
+
+    // Takes the next piece of the body out of `input`: how much of it was used, and the data
+    fn decode(&mut self, input: &[u8]) -> io::Result<(usize, Option<(usize, usize)>)> {
+        match self {
+            Decoder::Length(left) => {
+                let take = (*left).min(input.len() as u64) as usize;
+                *left -= take as u64;
+                Ok((take, (take > 0).then_some((0, take))))
+            }
+            Decoder::Chunked(chunked) => chunked.decode(input),
+        }
+    }
+}
+
+// The body of the request in progress, while it's still coming in
+struct InBody {
+    channel: Arc<BodyChannel>,
+    decoder: Decoder,
+    // The body was dropped before its end: what's left is read and thrown away
+    discarded: u64,
+    sent_continue: bool,
+    expect_continue: bool,
+}
+
+// How the body of a response goes out
+enum Framing {
+    // All of it is in the write buffer already, or there's none
+    Done,
+    Length(u64),
+    Chunked,
+    // HTTP/1.0 without a length: the end of the connection is the end of the body
+    UntilClose,
+}
+
+// The response of the request in progress
+enum Out {
+    // The handlers haven't sent the status and the headers yet
+    WaitingHead,
+    // Streaming the body
+    Body(ResponseBody, Framing),
+    Done,
+}
+
+struct Connection<T> {
+    io: T,
+    // What came off the socket and wasn't used yet: read[read_at..]
+    read: Vec<u8>,
+    read_at: usize,
+    // What's waiting to go out: write[written..], and then big[big_written..] (followed by a
+    // CRLF when it's a chunk of a chunked body)
+    write: Vec<u8>,
+    written: usize,
+    big: Bytes,
+    big_written: usize,
+    big_crlf: bool,
+    // The client is done sending
+    read_closed: bool,
+    keep_alive: bool,
+    // The connection is closing: what's in the write buffer goes out, and then it closes
+    closing: bool,
+
+    // The request in progress
+    handling: Option<Handling>,
+    out: Out,
+    in_body: Option<InBody>,
+    is_head: bool,
+    version: Version,
+    slot: Rc<ResponseSlot>,
+}
+
+// What serving the connection ended with
+enum End {
+    Closed,
+    // An upgrade: hyper takes the connection from the request that starts at read[read_at..]
+    Upgrade,
+}
+
+pub(crate) async fn serve<T>(worker: Rc<Worker>, io: T, remote_address: SocketAddr)
+where
+    T: Read + Write + Unpin + Send + 'static,
+{
+    let id = worker.add_connection();
+    let mut connection = Connection {
+        io,
+        read: Vec::new(),
+        read_at: 0,
+        write: Vec::new(),
+        written: 0,
+        big: Bytes::new(),
+        big_written: 0,
+        big_crlf: false,
+        read_closed: false,
+        keep_alive: true,
+        closing: false,
+        handling: None,
+        out: Out::Done,
+        in_body: None,
+        is_head: false,
+        version: Version::HTTP_11,
+        slot: Rc::new(ResponseSlot::new()),
+    };
+
+    let end =
+        std::future::poll_fn(|cx| connection.poll_serve(cx, &worker, id, remote_address)).await;
+    worker.remove_connection(id);
+
+    match end {
+        End::Closed => {
+            // Anything left (a streamed body that hyper isn't sending anymore, the handlers)
+            // goes now: the body stream finds out that the client is gone, and the handlers
+            // finish in a task of their own
+            connection.out = Out::Done;
+            connection.handling = None;
+            let _ = std::future::poll_fn(|cx| Pin::new(&mut connection.io).poll_shutdown(cx)).await;
+        }
+        End::Upgrade => {
+            let Connection {
+                io, read, read_at, ..
+            } = connection;
+            let replay = Bytes::copy_from_slice(&read[read_at..]);
+            give_back(read);
+            // In a box: hyper's connection takes a few KB, which every connection would carry
+            // if it were part of this one
+            Box::pin(serve_requests(
+                worker,
+                Replay { replay, io },
+                remote_address,
+            ))
+            .await;
+        }
+    }
+}
+
+impl<T: Read + Write + Unpin> Connection<T> {
+    fn poll_serve(
+        &mut self,
+        cx: &mut Context<'_>,
+        worker: &Rc<Worker>,
+        id: usize,
+        remote_address: SocketAddr,
+    ) -> Poll<End> {
+        loop {
+            if self.closing {
+                return self.poll_close(cx);
+            }
+            if self.handling.is_some() || !matches!(self.out, Out::Done) || self.in_body.is_some() {
+                // A request in progress. When the server is closing, its response is the
+                // connection's last one (and says so).
+                if worker.closing.get() {
+                    self.keep_alive = false;
+                }
+                match self.poll_request(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(())) => return self.poll_close(cx),
+                    Poll::Ready(Ok(())) => {}
+                }
+                if !self.keep_alive {
+                    return self.poll_close(cx);
+                }
+                continue;
+            }
+
+            // What waits to go out goes before the next request adds to it: a big body that
+            // isn't in the write buffer, or responses to many pipelined requests
+            if !self.big.is_empty() || self.write.len() - self.written >= WRITE_HIGH_WATER_MARK {
+                match self.poll_flush(cx) {
+                    Poll::Ready(Ok(())) => {}
+                    Poll::Ready(Err(_)) => return Poll::Ready(End::Closed),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+
+            if worker.closing.get() && self.read_at == self.read.len() {
+                return self.poll_close(cx);
+            }
+
+            // The next request, if all of its head is here
+            if self.read_at < self.read.len() {
+                match parse_head(&self.read[self.read_at..]) {
+                    Parsed::Head(head) => {
+                        worker.got_head(id);
+                        if head.upgrade || head.method == Method::CONNECT {
+                            if self.poll_flush(cx).is_pending() {
+                                return Poll::Pending;
+                            }
+                            return Poll::Ready(End::Upgrade);
+                        }
+                        self.start(worker, head, remote_address);
+                        continue;
+                    }
+                    Parsed::Invalid(status) => {
+                        self.write_error(status);
+                        return self.poll_close(cx);
+                    }
+                    Parsed::Partial => {}
+                }
+            }
+
+            // More of it has to come in first. What's ready to go out goes now (all the
+            // responses to the requests that came in with one read go out together).
+            match self.poll_flush(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(_)) => return Poll::Ready(End::Closed),
+                Poll::Pending => return Poll::Pending,
+            }
+            if self.read_closed {
+                return Poll::Ready(End::Closed);
+            }
+            if worker.waiting_for_head(id, cx) {
+                // It took too long
+                return Poll::Ready(End::Closed);
+            }
+            if self.read_at == self.read.len() {
+                // Idle: the connection keeps no buffer while it waits
+                self.release_read_buffer();
+            }
+            match self.poll_read_more(cx) {
+                Poll::Ready(Ok(0)) => self.read_closed = true,
+                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Err(_)) => return Poll::Ready(End::Closed),
+                Poll::Pending => {
+                    // Over TLS, the handshake may have something to say
+                    if let Poll::Ready(Err(_)) = Pin::new(&mut self.io).poll_flush(cx) {
+                        return Poll::Ready(End::Closed);
+                    }
+                    return Poll::Pending;
+                }
+            }
+        }
+    }
+
+    fn release_read_buffer(&mut self) {
+        self.read_at = 0;
+        if self.read.capacity() != 0 {
+            give_back(std::mem::take(&mut self.read));
+        }
+    }
+
+    // Reads what the socket has into the read buffer. Ok(0) when the client is done sending.
+    fn poll_read_more(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        if self.read_at == self.read.len() {
+            self.read.clear();
+            self.read_at = 0;
+        }
+        if self.read.capacity() == 0 {
+            self.read = take_buffer();
+        } else if self.read.capacity() - self.read.len() < BUFFER_SIZE / 4 {
+            if self.read_at > 0 {
+                self.read.drain(..self.read_at);
+                self.read_at = 0;
+            }
+            if self.read.capacity() - self.read.len() < BUFFER_SIZE / 4 {
+                self.read.reserve(self.read.capacity().max(BUFFER_SIZE));
+            }
+        }
+        let filled = self.read.len();
+        let spare = self.read.spare_capacity_mut();
+        let mut buffer = ReadBuf::uninit(spare);
+        match Pin::new(&mut self.io).poll_read(cx, buffer.unfilled()) {
+            Poll::Ready(Ok(())) => {
+                let read = buffer.filled().len();
+                // SAFETY: the read filled that many bytes of the spare capacity
+                unsafe { self.read.set_len(filled + read) };
+                Poll::Ready(Ok(read))
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => {
+                // Nothing to read yet: a connection that waits keeps no buffer
+                if self.read.is_empty() {
+                    self.release_read_buffer();
+                }
+                Poll::Pending
+            }
+        }
+    }
+
+    // Sends what's in the write buffer, and the big body after it
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            while self.written < self.write.len() {
+                match Pin::new(&mut self.io).poll_write(cx, &self.write[self.written..]) {
+                    Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                    Poll::Ready(Ok(written)) => self.written += written,
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            if self.big.is_empty() {
+                break;
+            }
+            while self.big_written < self.big.len() {
+                match Pin::new(&mut self.io).poll_write(cx, &self.big[self.big_written..]) {
+                    Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                    Poll::Ready(Ok(written)) => self.big_written += written,
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            self.big = Bytes::new();
+            self.big_written = 0;
+            if !std::mem::take(&mut self.big_crlf) {
+                break;
+            }
+            self.write.clear();
+            self.written = 0;
+            self.write_buffer().extend_from_slice(b"\r\n");
+        }
+        if self.write.capacity() != 0 {
+            self.written = 0;
+            give_back(std::mem::take(&mut self.write));
+        }
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_close(&mut self, cx: &mut Context<'_>) -> Poll<End> {
+        self.closing = true;
+        match self.poll_flush(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(_) => Poll::Ready(End::Closed),
+        }
+    }
+
+    fn write_buffer(&mut self) -> &mut Vec<u8> {
+        if self.write.capacity() == 0 {
+            self.write = take_buffer();
+        }
+        &mut self.write
+    }
+
+    fn write_error(&mut self, status: u16) {
+        let line: &[u8] = match status {
+            431 => b"HTTP/1.1 431 Request Header Fields Too Large\r\n",
+            _ => b"HTTP/1.1 400 Bad Request\r\n",
+        };
+        let out = self.write_buffer();
+        out.extend_from_slice(line);
+        out.extend_from_slice(b"content-length: 0\r\nconnection: close\r\n");
+        write_date(out);
+        out.extend_from_slice(b"\r\n");
+        self.keep_alive = false;
+    }
+
+    // Sets a request up and starts its handlers
+    fn start(&mut self, worker: &Rc<Worker>, head: Head, remote_address: SocketAddr) {
+        self.read_at += head.size;
+        self.keep_alive = head.keep_alive;
+        self.is_head = head.method == Method::HEAD;
+        self.version = head.version;
+
+        // The body. When all of it came in with the head (the usual case for a small one),
+        // the request gets it as it is. Otherwise it comes through a channel, read off the
+        // socket as the handlers ask for it.
+        let body = match head.body {
+            BodyLength::None => RequestBody::empty(),
+            BodyLength::Known(length) if (self.read.len() - self.read_at) as u64 >= length => {
+                let end = self.read_at + length as usize;
+                let body = Bytes::copy_from_slice(&self.read[self.read_at..end]);
+                self.read_at = end;
+                RequestBody::full(body)
+            }
+            length => {
+                let (decoder, remaining) = match length {
+                    BodyLength::Known(length) => (Decoder::Length(length), Some(length)),
+                    _ => (Decoder::Chunked(Chunked::Size { size: 0, digits: 0 }), None),
+                };
+                let channel = Arc::new(BodyChannel::new(remaining));
+                self.in_body = Some(InBody {
+                    channel: channel.clone(),
+                    decoder,
+                    discarded: 0,
+                    sent_continue: false,
+                    expect_continue: head.expect_continue,
+                });
+                RequestBody::connection(channel)
+            }
+        };
+        if self.read_at == self.read.len() {
+            self.read.clear();
+            self.read_at = 0;
+        }
+
+        let mut http = http::Request::new(body);
+        *http.method_mut() = head.method;
+        *http.version_mut() = head.version;
+        *http.headers_mut() = head.headers;
+
+        let handlers = handle_request(
+            worker,
+            &self.slot,
+            http,
+            head.url,
+            head.accept_encoding,
+            remote_address,
+        );
+        self.handling = Some(Handling(Some(handlers), self.slot.clone()));
+        self.out = Out::WaitingHead;
+    }
+
+    // Drives the request in progress: its handlers, its response and its body. Ready once
+    // all of it is done, Err when the connection has to close right away.
+    fn poll_request(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), ()>> {
+        loop {
+            let mut again = false;
+
+            // The handlers run as part of the connection's task, until they're done
+            if let Some(Handling(handlers @ Some(_), slot)) = &mut self.handling {
+                slot.in_hypers_turn.set(true);
+                let done = handlers
+                    .as_mut()
+                    .is_some_and(|handlers| handlers.as_mut().poll(cx).is_ready());
+                slot.in_hypers_turn.set(false);
+                if done {
+                    // Done: nothing is left to finish in a task of its own (see Handling)
+                    *handlers = None;
+                    self.handling = None;
+                }
+            }
+
+            // The status and the headers, as soon as the handlers send them
+            if matches!(self.out, Out::WaitingHead) {
+                match self.slot.poll_response(cx) {
+                    Poll::Ready(Ok(response)) => {
+                        self.write_head(response);
+                        again = true;
+                    }
+                    // Destroyed: the connection closes without a response
+                    Poll::Ready(Err(_)) => return Poll::Ready(Err(())),
+                    Poll::Pending => {}
+                }
+            }
+
+            // The rest of a streamed body
+            if let Out::Body(..) = self.out {
+                match self.poll_body_out(cx) {
+                    Poll::Ready(Ok(())) => {}
+                    Poll::Ready(Err(())) => return Poll::Ready(Err(())),
+                    Poll::Pending => {}
+                }
+            }
+
+            // The request body, as the handlers ask for it
+            if self.in_body.is_some() {
+                match self.poll_body_in(cx) {
+                    Poll::Ready(Ok(true)) => again = true,
+                    Poll::Ready(Ok(false)) => {}
+                    Poll::Ready(Err(())) => return Poll::Ready(Err(())),
+                    Poll::Pending => {}
+                }
+            }
+
+            if self.handling.is_none() && matches!(self.out, Out::Done) {
+                if let Some(in_body) = &self.in_body {
+                    // The handlers are done, and someone still has the body (or the rest of
+                    // it is being thrown away): the next request comes after it
+                    if !in_body.decoder.is_done() && !again {
+                        return Poll::Pending;
+                    }
+                    if in_body.decoder.is_done() {
+                        self.in_body = None;
+                    } else {
+                        continue;
+                    }
+                }
+                return Poll::Ready(Ok(()));
+            }
+            if !again {
+                return Poll::Pending;
+            }
+        }
+    }
+
+    // Puts the status line and the headers in the write buffer, with all of a body that's
+    // already there
+    fn write_head(&mut self, response: Response<ResponseBody>) {
+        let (parts, body) = response.into_parts();
+        let status = parts.status;
+        let mut headers = parts.headers;
+
+        let no_body = status.is_informational()
+            || status == StatusCode::NO_CONTENT
+            || status == StatusCode::NOT_MODIFIED;
+        if headers
+            .get(header::CONNECTION)
+            .is_some_and(|value| has_token(value.as_bytes(), b"close"))
+        {
+            self.keep_alive = false;
+        }
+
+        let full = match &body {
+            ResponseBody::Full(body) => Some(body.as_ref().map_or(0, |body| body.len()) as u64),
+            ResponseBody::Http(body) => body.size_hint().exact().filter(|_| body.is_end_stream()),
+            ResponseBody::Stream(_) => None,
+        };
+
+        let framing = if no_body {
+            if status != StatusCode::NOT_MODIFIED {
+                headers.remove(header::CONTENT_LENGTH);
+                headers.remove(header::TRANSFER_ENCODING);
+            }
+            Framing::Done
+        } else if let Some(length) = full {
+            headers.remove(header::TRANSFER_ENCODING);
+            if !self.is_head || !headers.contains_key(header::CONTENT_LENGTH) {
+                headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+            }
+            Framing::Done
+        } else if let Some(length) = headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| parse_length(value.as_bytes()))
+        {
+            headers.remove(header::TRANSFER_ENCODING);
+            if let ResponseBody::Http(body) = &body {
+                if let Some(exact) = body.size_hint().exact() {
+                    if exact != length {
+                        headers.insert(header::CONTENT_LENGTH, HeaderValue::from(exact));
+                    }
+                }
+            }
+            Framing::Length(length)
+        } else if let Some(length) = match &body {
+            ResponseBody::Http(body) => body.size_hint().exact(),
+            _ => None,
+        } {
+            headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+            Framing::Length(length)
+        } else if self.version == Version::HTTP_11 {
+            headers.insert(
+                header::TRANSFER_ENCODING,
+                HeaderValue::from_static("chunked"),
+            );
+            Framing::Chunked
+        } else {
+            headers.remove(header::TRANSFER_ENCODING);
+            self.keep_alive = false;
+            Framing::UntilClose
+        };
+
+        // A request body that the handlers didn't read gets thrown away after the response,
+        // up to a limit (see poll_body_in). A Connection: close here saves the client from
+        // sending the rest, when the limit is already passed.
+        if let Some(in_body) = &self.in_body {
+            if let Decoder::Length(left) = in_body.decoder {
+                if left > MAX_DISCARDED_BODY {
+                    self.keep_alive = false;
+                }
+            }
+        }
+
+        let keep_alive = self.keep_alive;
+        let version = self.version;
+        let is_head = self.is_head;
+        let out = self.write_buffer();
+        write_status_line(out, status);
+        for (name, value) in headers.iter() {
+            out.extend_from_slice(name.as_str().as_bytes());
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(value.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+        if !headers.contains_key(header::CONNECTION) {
+            if !keep_alive {
+                out.extend_from_slice(b"connection: close\r\n");
+            } else if version == Version::HTTP_10 {
+                out.extend_from_slice(b"connection: keep-alive\r\n");
+            }
+        }
+        if !headers.contains_key(header::DATE) {
+            write_date(out);
+        }
+        out.extend_from_slice(b"\r\n");
+        // The next response can have the map
+        header_maps::give_back(headers);
+
+        if is_head || no_body {
+            self.out = Out::Done;
+            return;
+        }
+        let mut body = body;
+        if let ResponseBody::Full(full) = &mut body {
+            if let Some(full) = full.take() {
+                if full.len() >= BIG_BODY {
+                    self.big = full;
+                } else {
+                    out.extend_from_slice(&full);
+                }
+            }
+            self.out = Out::Done;
+            return;
+        }
+        match framing {
+            Framing::Done => self.out = Out::Done,
+            framing => self.out = Out::Body(body, framing),
+        }
+    }
+
+    // Writes the chunks of a streamed body as they come. Ready(Ok) once all of it is in the
+    // write buffer, Pending while it waits for a chunk or for the client to take what's there.
+    fn poll_body_out(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), ()>> {
+        loop {
+            if !self.big.is_empty() || self.write.len() - self.written >= WRITE_HIGH_WATER_MARK {
+                match self.poll_flush(cx) {
+                    Poll::Ready(Ok(())) => {}
+                    Poll::Ready(Err(_)) => return Poll::Ready(Err(())),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            let Out::Body(body, framing) = &mut self.out else {
+                return Poll::Ready(Ok(()));
+            };
+            let frame = match body {
+                ResponseBody::Stream(stream) => stream
+                    .poll_next(cx)
+                    .map(|chunk| chunk.map(|chunk| chunk.map(Some))),
+                ResponseBody::Http(body) => body
+                    .poll_frame(cx)
+                    .map(|frame| frame.map(|frame| frame.map(|frame| frame.into_data().ok()))),
+                ResponseBody::Full(body) => Poll::Ready(body.take().map(|body| Ok(Some(body)))),
+            };
+            match frame {
+                Poll::Pending => {
+                    // Send what's there while we wait for more
+                    return match self.poll_flush(cx) {
+                        Poll::Ready(Err(_)) => Poll::Ready(Err(())),
+                        _ => Poll::Pending,
+                    };
+                }
+                Poll::Ready(Some(Err(_))) => return Poll::Ready(Err(())),
+                Poll::Ready(Some(Ok(None))) => {}
+                Poll::Ready(Some(Ok(Some(chunk)))) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let mut overflow = false;
+                    let chunked = matches!(framing, Framing::Chunked);
+                    let chunk = match framing {
+                        Framing::Length(left) => {
+                            // Never more than the Content-Length said
+                            let take = (*left).min(chunk.len() as u64);
+                            *left -= take;
+                            overflow = take < chunk.len() as u64;
+                            chunk.slice(..take as usize)
+                        }
+                        _ => chunk,
+                    };
+                    let big = chunk.len() >= BIG_BODY;
+                    let out = self.write_buffer();
+                    if chunked {
+                        let mut size = [0u8; 16];
+                        let size = hex(chunk.len(), &mut size);
+                        out.extend_from_slice(size);
+                        out.extend_from_slice(b"\r\n");
+                        if big {
+                            self.big = chunk;
+                            self.big_crlf = true;
+                        } else {
+                            out.extend_from_slice(&chunk);
+                            out.extend_from_slice(b"\r\n");
+                        }
+                    } else if big {
+                        self.big = chunk;
+                    } else {
+                        out.extend_from_slice(&chunk);
+                    }
+                    if overflow {
+                        self.keep_alive = false;
+                        self.out = Out::Done;
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+                Poll::Ready(None) => {
+                    match framing {
+                        Framing::Chunked => self.write_buffer().extend_from_slice(b"0\r\n\r\n"),
+                        // The body was shorter than its Content-Length: the client can only
+                        // tell by the connection closing
+                        Framing::Length(left) if *left > 0 => self.keep_alive = false,
+                        _ => {}
+                    }
+                    self.out = Out::Done;
+                    return Poll::Ready(Ok(()));
+                }
+            }
+        }
+    }
+
+    // Moves the request body along: a chunk for the body when it asks for one, or the rest
+    // thrown away once it's dropped. Ready(Ok(true)) when it handed the body something.
+    fn poll_body_in(&mut self, cx: &mut Context<'_>) -> Poll<Result<bool, ()>> {
+        let Some(in_body) = &mut self.in_body else {
+            return Poll::Ready(Ok(false));
+        };
+        let discarding = match in_body.channel.wants_chunk(cx.waker()) {
+            None => true,
+            Some(true) => false,
+            Some(false) => return Poll::Ready(Ok(false)),
+        };
+
+        loop {
+            let Some(in_body) = &mut self.in_body else {
+                return Poll::Ready(Ok(false));
+            };
+            if in_body.decoder.is_done() {
+                if !discarding {
+                    in_body.channel.send(Ok(None), cx.waker());
+                }
+                return Poll::Ready(Ok(!discarding));
+            }
+
+            // What's already in the read buffer
+            if self.read_at < self.read.len() {
+                match in_body.decoder.decode(&self.read[self.read_at..]) {
+                    Ok((used, data)) => {
+                        let start = self.read_at;
+                        self.read_at += used;
+                        if let Some((from, to)) = data {
+                            if discarding {
+                                in_body.discarded += (to - from) as u64;
+                                if in_body.discarded > MAX_DISCARDED_BODY {
+                                    // Not worth reading: the connection closes instead
+                                    self.keep_alive = false;
+                                    self.in_body = None;
+                                    return Poll::Ready(Ok(false));
+                                }
+                            } else {
+                                let chunk =
+                                    Bytes::copy_from_slice(&self.read[start + from..start + to]);
+                                in_body.channel.send(Ok(Some(chunk)), cx.waker());
+                                return Poll::Ready(Ok(true));
+                            }
+                        }
+                        if self.read_at == self.read.len() {
+                            self.read.clear();
+                            self.read_at = 0;
+                        }
+                        continue;
+                    }
+                    Err(error) => {
+                        // A broken body: the rest of the connection can't be made sense of
+                        return Poll::Ready(Ok(self.end_body(Err(error), discarding, cx)));
+                    }
+                }
+            }
+
+            if self.read_closed {
+                // The client stopped sending before the end of the body
+                let error = io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the client stopped sending before the end of the body",
+                );
+                return Poll::Ready(Ok(self.end_body(Err(error), discarding, cx)));
+            }
+
+            // The client waits for a 100 Continue before it sends the body
+            if in_body.expect_continue && !in_body.sent_continue && !discarding {
+                in_body.sent_continue = true;
+                self.write_buffer()
+                    .extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
+            }
+            if self.written < self.write.len() {
+                if let Poll::Ready(Err(_)) = self.poll_flush(cx) {
+                    return Poll::Ready(Err(()));
+                }
+            }
+
+            match self.poll_read_more(cx) {
+                Poll::Ready(Ok(0)) => self.read_closed = true,
+                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Err(error)) => {
+                    self.read_closed = true;
+                    return Poll::Ready(Ok(self.end_body(Err(error), discarding, cx)));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+
+    // The body can't be read to its end: the handlers get the error (unless the body was
+    // dropped), and the connection closes once the response is out. True when the body got it.
+    fn end_body(&mut self, error: io::Result<()>, discarding: bool, cx: &Context<'_>) -> bool {
+        self.keep_alive = false;
+        let Some(in_body) = self.in_body.take() else {
+            return false;
+        };
+        if discarding {
+            return false;
+        }
+        if let Err(error) = error {
+            in_body.channel.send(Err(error), cx.waker());
+        }
+        true
+    }
+}
+
+fn has_token(value: &[u8], token: &[u8]) -> bool {
+    value
+        .split(|&byte| byte == b',')
+        .any(|part| trim(part).eq_ignore_ascii_case(token))
+}
+
+fn write_status_line(out: &mut Vec<u8>, status: StatusCode) {
+    let line: &[u8] = match status.as_u16() {
+        200 => b"HTTP/1.1 200 OK\r\n",
+        201 => b"HTTP/1.1 201 Created\r\n",
+        204 => b"HTTP/1.1 204 No Content\r\n",
+        301 => b"HTTP/1.1 301 Moved Permanently\r\n",
+        302 => b"HTTP/1.1 302 Found\r\n",
+        304 => b"HTTP/1.1 304 Not Modified\r\n",
+        400 => b"HTTP/1.1 400 Bad Request\r\n",
+        401 => b"HTTP/1.1 401 Unauthorized\r\n",
+        403 => b"HTTP/1.1 403 Forbidden\r\n",
+        404 => b"HTTP/1.1 404 Not Found\r\n",
+        500 => b"HTTP/1.1 500 Internal Server Error\r\n",
+        _ => {
+            out.extend_from_slice(b"HTTP/1.1 ");
+            out.extend_from_slice(status.as_str().as_bytes());
+            out.push(b' ');
+            out.extend_from_slice(status.canonical_reason().unwrap_or("").as_bytes());
+            out.extend_from_slice(b"\r\n");
+            return;
+        }
+    };
+    out.extend_from_slice(line);
+}
+
+// A number in hexadecimal, for the size of a chunk
+fn hex(mut value: usize, buffer: &mut [u8; 16]) -> &[u8] {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut at = buffer.len();
+    loop {
+        at -= 1;
+        buffer[at] = DIGITS[value & 15];
+        value >>= 4;
+        if value == 0 {
+            break;
+        }
+    }
+    &buffer[at..]
+}
+
+// A connection handed over to hyper, which first reads again what we had already read
+struct Replay<T> {
+    replay: Bytes,
+    io: T,
+}
+
+impl<T: Read + Unpin> Read for Replay<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        mut buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.replay.is_empty() {
+            let size = self.replay.len().min(buf.remaining());
+            let replay = self.replay.split_to(size);
+            buf.put_slice(&replay);
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl<T: Write + Unpin> Write for Replay<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}

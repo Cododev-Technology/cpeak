@@ -5,7 +5,7 @@
 
 Cpeak is a minimal and fast Rust framework. As of October 2026, it's ranked #1 of 95 frameworks on the [HttpArena](https://www.http-arena.com/) HTTP/1.1 leaderboard, surpassing Drogon (C++), Vert.x (Java), Bun (TS), Actix Web (Rust) and others. It's the Rust port of the [Cpeak Node.js framework](https://github.com/Cododev-Technology/cpeak/tree/main/node), with the same API, the same names and the same concepts. You would use Cpeak Node.js if you want maximum development speed, and Cpeak for Rust if you want the best performance, control and memory usage over your application.
 
-Cpeak gives you routing, middleware functions, JSON parsing, cookie parsing, CORS, compression, authentication and more. Built on top of [tokio](https://tokio.rs) and [hyper](https://hyper.rs). If you know Express.js or the Node.js version of Cpeak, you already know how to use it.
+Cpeak gives you routing, middleware functions, JSON parsing, cookie parsing, CORS, compression, authentication and more. Built on top of [tokio](https://tokio.rs), with its own HTTP/1.1 engine (and [hyper](https://hyper.rs) for the upgrades, like WebSockets). If you know Express.js or the Node.js version of Cpeak, you already know how to use it.
 
 Cpeak for Rust has all the features of the Node.js version of Cpeak, and it uses every CPU core of your machine out of the box. Additionally, it has a codebase that you can easily navigate, audit and change if you want. It mirrors the Node.js codebase file by file, with the same names and the same comments. On HttpArena's 64-core machine it handles 2.59 million plain requests per second, and 1.28 million JSON responses per second over TLS. You can see all the results [here](https://www.http-arena.com/frameworks/cpeak/). _Videos on navigating and understanding the codebase will be added soon._
 
@@ -313,7 +313,7 @@ server.route("post", "/notes", async |req, res| {
 
 ### Using Crates of the Ecosystem
 
-Cpeak is built on hyper and tokio, and speaks the types that the rest of the Rust HTTP ecosystem uses (the `http` crate's), so crates made for axum, tower and hyper work with it.
+Cpeak is built on tokio, and speaks the types that the rest of the Rust HTTP ecosystem uses (the `http` crate's), so crates made for axum, tower and hyper work with it. It reads and writes HTTP/1.1 with an engine of its own, which keeps no buffer for a connection that waits (about 1 KB of memory per idle keep-alive connection, where it took 14 KB with hyper), and hands the connection to hyper for an upgrade (a WebSocket, for example).
 
 **Tower layers** are the middleware of that ecosystem: the timeouts, request ids, compression and body limits of [tower-http](https://docs.rs/tower-http), rate limiting with [tower_governor](https://docs.rs/tower_governor), sessions with [tower-sessions](https://docs.rs/tower-sessions), and middleware written with axum's `middleware::from_fn`. Add one with `cpeak::layer()`, wherever you'd add a middleware function:
 

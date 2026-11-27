@@ -1,18 +1,20 @@
-// HTTPS: the TLS layer between the TCP socket and hyper. In Node.js this is the node:https
-// module, which comes with the runtime. Here it's built on rustls.
+// HTTPS: the TLS layer between the TCP socket and our HTTP/1.1 connection (and hyper, for an
+// upgrade). In Node.js this is the node:https module, which comes with the runtime. Here it's
+// built on rustls.
 //
-// rustls does the TLS itself: it turns the encrypted data we read from the socket into the
-// plain requests that hyper parses, and the plain responses that hyper writes into the
-// encrypted data we write to the socket. What this file decides is when to read and write:
+// We use rustls' "unbuffered" API, where the buffers belong to us instead of to rustls. rustls'
+// usual API keeps a buffer of at least 4KB for every connection for as long as it's open, and
+// copies what goes out into buffers of its own, one per record. Here a connection only has a
+// buffer while there's something in it, taken from the worker's spare ones, so a connection
+// that waits for its next request keeps nothing but rustls' own state (its keys).
 //
-// - One read takes everything the client sent off the socket. rustls on its own asks for
-//   4 KB at a time, so a request with a 10 KB body would cost three system calls instead of one.
-// - Nothing is written to the socket while hyper is at work. Whatever there is to send after
-//   one of hyper's turns (the responses, and the TLS handshake too) goes out with one write,
-//   exactly like on our plain connections (see HeldBack in server.rs).
+// When to read and write is the same as for the plain connections:
+// - One read takes everything the client sent off the socket.
+// - What's encrypted waits until the connection flushes (after it handled what came in with
+//   one read), and goes out with one write: the responses, and the handshake too.
 
 use std::cell::RefCell;
-use std::io::{self, BufRead, Write};
+use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{ready, Context, Poll};
@@ -20,7 +22,11 @@ use std::task::{ready, Context, Poll};
 use hyper::rt::{ReadBuf, ReadBufCursor};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::{ServerConfig, ServerConnection};
+use rustls::server::UnbufferedServerConnection;
+use rustls::unbuffered::{
+    ConnectionState, EncodeError, EncryptError, InsufficientSizeError, UnbufferedStatus,
+};
+use rustls::ServerConfig;
 
 use crate::internal::types::HttpsOptions;
 
@@ -66,141 +72,263 @@ fn read_https_options(options: &HttpsOptions) -> Result<ResolvedHttpsConfig, Str
     Ok(Arc::new(config))
 }
 
-// The most that one read takes off a socket: two of the largest TLS records there are
-const INCOMING_SIZE: usize = 2 * (16 * 1024 + 256 + 5);
+// The size of the buffers a connection reads the encrypted data into and encrypts into: a
+// little more than the largest TLS record there is (16KB of data plus its framing), so one
+// always fits
+const BUFFER_SIZE: usize = 16 * 1024 + 2048;
 
+// How many spare buffers a worker keeps, and how big one can be to be kept
+const MAX_SPARE_BUFFERS: usize = 32;
+const MAX_SPARE_BUFFER_SIZE: usize = 128 * 1024;
+
+// Handshake messages can be bigger than a record, but not bigger than this
+const MAX_INCOMING: usize = 64 * 1024 + BUFFER_SIZE;
+
+// The spare buffers of a worker thread. Unlike h1.rs' they're kept filled with zeros (rustls
+// writes into initialized memory), which is done once per buffer and not once per use.
 thread_local! {
-    // Where the encrypted data lands when it comes off a socket, before rustls takes it in.
-    // It's only in use during one read, so one per worker thread is all we need.
-    static INCOMING: RefCell<Box<[u8]>> = RefCell::new(vec![0; INCOMING_SIZE].into_boxed_slice());
+    static SPARE_BUFFERS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
 }
 
-// A connection over TLS, as hyper sees it: what hyper reads from it is decrypted, and what
-// hyper writes to it gets encrypted
+fn take_buffer() -> Vec<u8> {
+    SPARE_BUFFERS
+        .try_with(|spare| spare.borrow_mut().pop())
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| vec![0; BUFFER_SIZE])
+}
+
+fn give_back(buffer: Vec<u8>) {
+    if buffer.is_empty() || buffer.len() > MAX_SPARE_BUFFER_SIZE {
+        return;
+    }
+    let _ = SPARE_BUFFERS.try_with(|spare| {
+        let mut spare = spare.borrow_mut();
+        if spare.len() < MAX_SPARE_BUFFERS {
+            spare.push(buffer);
+        }
+    });
+}
+
+// A buffer that holds data in buffer[start..end], and that goes back to the spare ones once
+// it's empty. buffer.len() is all of it (zeros where there's no data).
+#[derive(Default)]
+struct Buffer {
+    buffer: Vec<u8>,
+    start: usize,
+    end: usize,
+}
+
+impl Buffer {
+    fn is_empty(&self) -> bool {
+        self.start == self.end
+    }
+
+    fn data(&self) -> &[u8] {
+        &self.buffer[self.start..self.end]
+    }
+
+    // At least `size` bytes of room after the data
+    fn room(&mut self, size: usize) -> &mut [u8] {
+        if self.buffer.is_empty() {
+            self.buffer = take_buffer();
+        }
+        if self.buffer.len() - self.end < size {
+            if self.start > 0 {
+                self.buffer.copy_within(self.start..self.end, 0);
+                self.end -= self.start;
+                self.start = 0;
+            }
+            if self.buffer.len() - self.end < size {
+                let grown = (self.end + size).max(self.buffer.len() * 2);
+                self.buffer.resize(grown, 0);
+            }
+        }
+        &mut self.buffer[self.end..]
+    }
+
+    fn filled(&mut self, size: usize) {
+        self.end += size;
+    }
+
+    fn consume(&mut self, size: usize) {
+        self.start += size;
+        if self.start >= self.end {
+            self.release();
+        }
+    }
+
+    fn release(&mut self) {
+        self.start = 0;
+        self.end = 0;
+        give_back(std::mem::take(&mut self.buffer));
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn tls_error(error: impl std::error::Error + Send + Sync + 'static) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
+}
+
+// A connection over TLS, as our HTTP/1.1 connection (and hyper) sees it: what they read from
+// it is decrypted, and what they write to it gets encrypted
 pub(crate) struct TlsSocket<T> {
     socket: T,
-    tls: ServerConnection,
-    // Encrypted data that came off the socket and that rustls hasn't taken in yet. rustls only
-    // holds on to so much decrypted data, and takes in more once hyper has read what it has.
-    not_taken_in: Vec<u8>,
-    // The client is done sending
+    tls: Box<UnbufferedServerConnection>,
+    // What came off the socket and rustls hasn't taken in yet
+    incoming: Buffer,
+    // What rustls decrypted and wasn't read yet
+    plaintext: Buffer,
+    // What's encrypted and waits to go out
+    outgoing: Buffer,
+    // The client is done sending (a close_notify, or the end of the TCP stream)
     ended: bool,
     said_goodbye: bool,
 }
 
+// What rustls needs before it can go on
+enum Needs {
+    // More of what the client sends
+    Incoming,
+    // Nothing: it can encrypt (the handshake is done), and what it decrypted is in `plaintext`
+    Nothing,
+}
+
 impl<T: hyper::rt::Read + hyper::rt::Write + Unpin> TlsSocket<T> {
     pub(crate) fn new(socket: T, config: &ResolvedHttpsConfig) -> io::Result<Self> {
-        let tls = ServerConnection::new(config.clone()).map_err(io::Error::other)?;
+        let tls = UnbufferedServerConnection::new(config.clone()).map_err(io::Error::other)?;
         Ok(Self {
             socket,
-            tls,
-            not_taken_in: Vec::new(),
+            tls: Box::new(tls),
+            incoming: Buffer::default(),
+            plaintext: Buffer::default(),
+            outgoing: Buffer::default(),
             ended: false,
             said_goodbye: false,
         })
     }
 
-    // Hand hyper the decrypted data that rustls has. False when there is none right now.
-    fn read_decrypted(&mut self, buf: &mut ReadBufCursor<'_>) -> io::Result<bool> {
-        let mut read = false;
-        while buf.remaining() > 0 {
-            let mut reader = self.tls.reader();
-            let decrypted = match reader.fill_buf() {
-                Ok(decrypted) => decrypted,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) => return Err(error),
-            };
-            if decrypted.is_empty() {
-                // The client ended the TLS session
-                self.ended = true;
-                break;
-            }
-            let size = decrypted.len().min(buf.remaining());
-            buf.put_slice(&decrypted[..size]);
-            reader.consume(size);
-            read = true;
-        }
-        Ok(read)
-    }
-
-    // Give rustls more of what the client sent: what we still have of it, or else what the
-    // socket has
-    fn poll_take_in(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if !self.not_taken_in.is_empty() {
-            let data = std::mem::take(&mut self.not_taken_in);
-            return Poll::Ready(self.take_in(&data));
-        }
-
-        INCOMING.with(|incoming| {
-            let mut incoming = incoming.borrow_mut();
-            let mut incoming = ReadBuf::new(&mut incoming);
-            ready!(Pin::new(&mut self.socket).poll_read(cx, incoming.unfilled()))?;
-            if incoming.filled().is_empty() {
-                self.ended = true;
-                return Poll::Ready(Ok(()));
-            }
-            Poll::Ready(self.take_in(incoming.filled()))
-        })
-    }
-
-    fn take_in(&mut self, mut data: &[u8]) -> io::Result<()> {
-        while !data.is_empty() {
-            match self.tls.read_tls(&mut data) {
-                // Whatever comes after the end of the TLS session isn't for us
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::InvalidData => return Err(error),
-                // rustls holds all the decrypted data it wants to. The rest waits until
-                // hyper has read some of that.
-                Err(_) => {
-                    self.not_taken_in.extend_from_slice(data);
-                    break;
-                }
-            }
-            // What rustls has to say about it (its part of the handshake, or an alert when
-            // this fails) is sent at the end of hyper's turn, like everything else
-            self.tls
-                .process_new_packets()
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        }
-        Ok(())
-    }
-
-    // Hand data to rustls, which encrypts it and keeps it until poll_send. It only keeps so
-    // much: when it takes nothing, some of it has to go out first.
-    fn poll_encrypt(
-        &mut self,
-        cx: &mut Context<'_>,
-        has_data: bool,
-        mut encrypt: impl FnMut(&mut ServerConnection) -> io::Result<usize>,
-    ) -> Poll<io::Result<usize>> {
+    // Lets rustls take in what came from the client, until it needs more or can encrypt.
+    // `encrypt` is called with the data to encrypt once it can, and gives back how much of it
+    // it encrypted.
+    fn process(&mut self, mut encrypt: Option<&[u8]>) -> io::Result<(Needs, usize)> {
         loop {
-            match encrypt(&mut self.tls) {
-                Ok(0) if has_data => {
-                    if !self.tls.wants_write() {
-                        return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            let Self {
+                tls,
+                incoming,
+                plaintext,
+                outgoing,
+                ended,
+                ..
+            } = self;
+            let data = &mut incoming.buffer[incoming.start..incoming.end];
+            let UnbufferedStatus { mut discard, state } = tls.process_tls_records(data);
+            let mut done = None;
+            match state.map_err(tls_error)? {
+                ConnectionState::ReadTraffic(mut traffic) => {
+                    while let Some(record) = traffic.next_record() {
+                        let record = record.map_err(tls_error)?;
+                        discard += record.discard;
+                        let room = plaintext.room(record.payload.len());
+                        room[..record.payload.len()].copy_from_slice(record.payload);
+                        plaintext.filled(record.payload.len());
                     }
-                    ready!(self.poll_send(cx))?;
                 }
-                result => return Poll::Ready(result),
+                ConnectionState::EncodeTlsData(mut encode) => {
+                    let mut size = BUFFER_SIZE;
+                    loop {
+                        match encode.encode(outgoing.room(size)) {
+                            Ok(written) => {
+                                outgoing.filled(written);
+                                break;
+                            }
+                            Err(EncodeError::InsufficientSize(InsufficientSizeError {
+                                required_size,
+                            })) => size = required_size,
+                            Err(error) => return Err(tls_error(error)),
+                        }
+                    }
+                }
+                // It's in `outgoing`, which goes out when the connection flushes
+                ConnectionState::TransmitTlsData(transmit) => transmit.done(),
+                ConnectionState::BlockedHandshake => done = Some((Needs::Incoming, 0)),
+                ConnectionState::WriteTraffic(mut traffic) => {
+                    let mut encrypted = 0;
+                    if let Some(data) = encrypt.take() {
+                        // Every record adds a header and a tag (and a byte for its type)
+                        let mut size = data.len() + (data.len() / (16 * 1024) + 1) * 64;
+                        loop {
+                            match traffic.encrypt(data, outgoing.room(size)) {
+                                Ok(written) => {
+                                    outgoing.filled(written);
+                                    break;
+                                }
+                                Err(EncryptError::InsufficientSize(InsufficientSizeError {
+                                    required_size,
+                                })) => size = required_size,
+                                Err(error) => return Err(tls_error(error)),
+                            }
+                        }
+                        encrypted = data.len();
+                    }
+                    done = Some((Needs::Nothing, encrypted));
+                }
+                ConnectionState::PeerClosed | ConnectionState::Closed => {
+                    *ended = true;
+                    done = Some((Needs::Nothing, 0));
+                }
+                // We don't accept early data, so there is none
+                _ => done = Some((Needs::Incoming, 0)),
+            }
+            incoming.consume(discard);
+            if let Some(done) = done {
+                return Ok(done);
             }
         }
     }
 
-    // Send what rustls has for the client. If the client can't take it all right now, the
-    // socket wakes the connection up once it can.
-    fn poll_send(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.tls.wants_write() {
-            let mut socket = Sending {
-                socket: &mut self.socket,
-                cx,
-            };
-            match self.tls.write_tls(&mut socket) {
-                Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
-                Err(error) => return Poll::Ready(Err(error)),
+    // Reads what the socket has. Ready(Ok(false)) when the client is done sending.
+    fn poll_read_socket(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+        if self.incoming.end - self.incoming.start >= MAX_INCOMING {
+            return Poll::Ready(Err(tls_error(io::Error::other("a TLS message is too big"))));
+        }
+        let room = self.incoming.room(4096);
+        let mut buffer = ReadBuf::new(room);
+        let result = Pin::new(&mut self.socket).poll_read(cx, buffer.unfilled());
+        let read = buffer.filled().len();
+        match result {
+            Poll::Ready(Ok(())) => {
+                self.incoming.filled(read);
+                if self.incoming.is_empty() {
+                    self.incoming.release();
+                }
+                Poll::Ready(Ok(read > 0))
             }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => {
+                // Nothing came: a connection that waits keeps no buffer
+                if self.incoming.is_empty() {
+                    self.incoming.release();
+                }
+                Poll::Pending
+            }
+        }
+    }
+
+    // Send what's encrypted. If the client can't take it all right now, the socket wakes the
+    // connection up once it can.
+    fn poll_send(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while !self.outgoing.is_empty() {
+            let written = ready!(Pin::new(&mut self.socket).poll_write(cx, self.outgoing.data()))?;
+            if written == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            self.outgoing.consume(written);
         }
         Poll::Ready(Ok(()))
     }
@@ -214,11 +342,29 @@ impl<T: hyper::rt::Read + hyper::rt::Write + Unpin> hyper::rt::Read for TlsSocke
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         loop {
-            // Reading nothing is how hyper learns that the client is done
-            if this.read_decrypted(&mut buf)? || this.ended || buf.remaining() == 0 {
+            if !this.plaintext.is_empty() {
+                let size = this.plaintext.data().len().min(buf.remaining());
+                buf.put_slice(&this.plaintext.data()[..size]);
+                this.plaintext.consume(size);
                 return Poll::Ready(Ok(()));
             }
-            ready!(this.poll_take_in(cx))?;
+            // Reading nothing is how the connection learns that the client is done
+            if this.ended || buf.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            let (needs, _) = this.process(None)?;
+            if !this.plaintext.is_empty() || this.ended {
+                continue;
+            }
+            if matches!(needs, Needs::Incoming) && !this.outgoing.is_empty() {
+                // The handshake has something to say before the client says more
+                if let Poll::Ready(Err(error)) = this.poll_send(cx) {
+                    return Poll::Ready(Err(error));
+                }
+            }
+            if !ready!(this.poll_read_socket(cx))? {
+                this.ended = true;
+            }
         }
     }
 }
@@ -229,22 +375,19 @@ impl<T: hyper::rt::Read + hyper::rt::Write + Unpin> hyper::rt::Write for TlsSock
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.get_mut()
-            .poll_encrypt(cx, !buf.is_empty(), |tls| tls.writer().write(buf))
-    }
-
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        let has_data = bufs.iter().any(|buf| !buf.is_empty());
-        self.get_mut()
-            .poll_encrypt(cx, has_data, |tls| tls.writer().write_vectored(bufs))
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        true
+        let this = self.get_mut();
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        // Don't let what waits to go out grow without end when the client is slow
+        if this.outgoing.data().len() >= MAX_SPARE_BUFFER_SIZE {
+            ready!(this.poll_send(cx))?;
+        }
+        match this.process(Some(buf))? {
+            (Needs::Nothing, written) if written > 0 => Poll::Ready(Ok(written)),
+            // The handshake isn't done, which can't be once the client sent a request
+            _ => Poll::Ready(Err(io::ErrorKind::NotConnected.into())),
+        }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -257,36 +400,22 @@ impl<T: hyper::rt::Read + hyper::rt::Write + Unpin> hyper::rt::Write for TlsSock
         let this = self.get_mut();
         if !this.said_goodbye {
             this.said_goodbye = true;
-            this.tls.send_close_notify();
+            let Self {
+                tls,
+                incoming,
+                outgoing,
+                ..
+            } = this;
+            let data = &mut incoming.buffer[incoming.start..incoming.end];
+            let UnbufferedStatus { discard, state } = tls.process_tls_records(data);
+            if let Ok(ConnectionState::WriteTraffic(mut traffic)) = state {
+                if let Ok(written) = traffic.queue_close_notify(outgoing.room(64)) {
+                    outgoing.filled(written);
+                }
+            }
+            incoming.consume(discard);
         }
         ready!(this.poll_send(cx))?;
         Pin::new(&mut this.socket).poll_shutdown(cx)
-    }
-}
-
-// The socket as rustls writes to it. rustls doesn't know about wakers: when the client can't
-// take more right now, it gets a "would block", and poll_send takes it from there.
-struct Sending<'a, 'b, T> {
-    socket: &'a mut T,
-    cx: &'a mut Context<'b>,
-}
-
-impl<T: hyper::rt::Write + Unpin> Write for Sending<'_, '_, T> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match Pin::new(&mut *self.socket).poll_write(self.cx, buf) {
-            Poll::Ready(result) => result,
-            Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
-        }
-    }
-
-    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
-        match Pin::new(&mut *self.socket).poll_write_vectored(self.cx, bufs) {
-            Poll::Ready(result) => result,
-            Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }

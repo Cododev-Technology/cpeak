@@ -4,6 +4,7 @@ pub(crate) mod crypto;
 pub(crate) mod errors;
 pub(crate) mod event_loop;
 pub(crate) mod files;
+pub(crate) mod h1;
 pub(crate) mod header_maps;
 pub(crate) mod json;
 pub(crate) mod json_writer;

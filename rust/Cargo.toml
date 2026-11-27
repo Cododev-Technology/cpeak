@@ -49,6 +49,8 @@ hmac = "0.12"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 getrandom = "0.3"
 httpdate = "1"
+# The parser of the request heads (the one hyper uses)
+httparse = "1"
 itoa = "1"
 # The float formatting serde_json uses, so res.json() writes the same floats
 zmij = "1"
