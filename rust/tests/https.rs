@@ -439,3 +439,55 @@ fn should_not_show_the_key_when_the_options_are_printed() {
     assert!(!printed.contains("PRIVATE KEY"));
     assert!(printed.contains("CERTIFICATE"));
 }
+
+// The cipher of a connection to the server on `port`, from a client that asks for AES-256-GCM
+// first (like OpenSSL does) and also offers AES-128-GCM
+fn cipher_with_aes_256_first(port: u16) -> rustls::CipherSuite {
+    use rustls::crypto::ring::cipher_suite::{TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384};
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.cipher_suites = vec![TLS13_AES_256_GCM_SHA384, TLS13_AES_128_GCM_SHA256];
+    let provider = Arc::new(provider);
+    let config = ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(TrustsAnything(provider)))
+        .with_no_client_auth();
+    let client =
+        ClientConnection::new(Arc::new(config), ServerName::try_from("localhost").unwrap())
+            .unwrap();
+    let mut connection = StreamOwned::new(client, TcpStream::connect(("127.0.0.1", port)).unwrap());
+    connection.write_all(&get("/", true)).unwrap();
+    let _ = read_to_end(&mut connection);
+    connection.conn.negotiated_cipher_suite().unwrap().suite()
+}
+
+// By default the client's choice of cipher wins, like in Node.js
+#[test]
+fn should_use_the_cipher_the_client_prefers() {
+    assert_eq!(
+        cipher_with_aes_256_first(port()),
+        rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+    );
+}
+
+// With https_prefer_aes_128, AES-128-GCM wins whenever the client offers it
+#[test]
+fn should_prefer_aes_128_when_asked_to() {
+    let port = common::serve(|| {
+        let mut app = Cpeak::new(CpeakOptions {
+            https: Some(HttpsOptions {
+                key: KEY.to_string(),
+                cert: CERT.to_string(),
+            }),
+            https_prefer_aes_128: true,
+            ..Default::default()
+        });
+        app.route("get", "/", async |_req, res| res.end("ok"));
+        app
+    });
+    assert_eq!(
+        cipher_with_aes_256_first(port),
+        rustls::CipherSuite::TLS13_AES_128_GCM_SHA256
+    );
+}

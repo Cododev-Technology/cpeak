@@ -343,7 +343,7 @@ let config = GovernorConfigBuilder::default().per_second(2).burst_size(5).finish
 server.before_each(cpeak::layer(GovernorLayer::new(config)));
 ```
 
-tower_governor, like other crates made for axum, looks for the client's address where axum puts it. Turn on Cpeak's `axum` feature for that: `cpeak = { version = "0.5", features = ["axum"] }`.
+tower_governor, like other crates made for axum, looks for the client's address where axum puts it. Turn on Cpeak's `axum` feature for that: `cpeak = { version = "0.6", features = ["axum"] }`.
 
 The values a layer adds to the request are there for `req.get()`, like the `Session` of tower-sessions:
 
@@ -983,6 +983,8 @@ server
 
 If your certificate was signed by an intermediate certificate, `cert` needs that one too, right after yours. With Let's Encrypt, that's the `fullchain.pem` file.
 
+The cipher is the one the client asks for first, like in Node.js. Most clients on computers (browsers, curl, OpenSSL) ask for AES-256-GCM first. With `https_prefer_aes_128: true` in `CpeakOptions`, the server picks AES-128-GCM whenever the client offers it, which takes about a third less work and is just as safe in practice. Leave it off if many of your clients are phones without AES in their hardware: they ask for ChaCha20 first, which is faster for them.
+
 A server speaks either HTTP or HTTPS. To have both, say HTTP on port 80 and HTTPS on port 443, put your routes in a function and make two servers with it:
 
 ```rust
@@ -1606,6 +1608,12 @@ fn main() {
 
 All version `0.x.x` releases are considered to be in active development. These versions include ongoing feature additions and API changes as we refine the framework, and keep it in line with the Node.js version of Cpeak. Frequent updates may require code changes, so version `0.x.x` is not recommended for production environments.
 For new features, bug fixes, and other changes that don't break existing code, the patch version will be increased. For changes that break existing code, the minor version will be increased.
+
+#### Upgrading from `0.5` to `0.6`
+
+`0.6` changes one thing that can stop existing code from compiling:
+
+- `CpeakOptions` has a new field, `https_prefer_aes_128` (see [HTTPS](#https)). If you build `CpeakOptions { ... }` without `..Default::default()` at the end, add it.
 
 #### Version `1.x.x`
 

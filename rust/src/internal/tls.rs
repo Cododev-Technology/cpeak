@@ -44,12 +44,18 @@ pub(crate) fn install_crypto_provider() {
 // What an HTTPS server keeps of its options: the certificate and the key, read once
 pub(crate) type ResolvedHttpsConfig = Arc<ServerConfig>;
 
-pub(crate) fn resolve_https_options(options: HttpsOptions) -> ResolvedHttpsConfig {
-    read_https_options(&options)
+pub(crate) fn resolve_https_options(
+    options: HttpsOptions,
+    prefer_aes_128: bool,
+) -> ResolvedHttpsConfig {
+    read_https_options(&options, prefer_aes_128)
         .unwrap_or_else(|error| panic!("[cpeak] Invalid https options: {error}"))
 }
 
-fn read_https_options(options: &HttpsOptions) -> Result<ResolvedHttpsConfig, String> {
+fn read_https_options(
+    options: &HttpsOptions,
+    prefer_aes_128: bool,
+) -> Result<ResolvedHttpsConfig, String> {
     let certificates = CertificateDer::pem_slice_iter(options.cert.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("cert can't be read ({error})"))?;
@@ -59,7 +65,14 @@ fn read_https_options(options: &HttpsOptions) -> Result<ResolvedHttpsConfig, Str
     let key = PrivateKeyDer::from_pem_slice(options.key.as_bytes())
         .map_err(|error| format!("key can't be read ({error}). It has to be in the PEM format."))?;
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut provider = rustls::crypto::ring::default_provider();
+    if prefer_aes_128 {
+        // AES-128-GCM first (the order of the others stays)
+        provider
+            .cipher_suites
+            .sort_by_key(|suite| suite.suite() != rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);
+    }
+    let provider = Arc::new(provider);
     let mut config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|error| error.to_string())?
@@ -68,6 +81,8 @@ fn read_https_options(options: &HttpsOptions) -> Result<ResolvedHttpsConfig, Str
         .map_err(|error| format!("cert and key can't be used ({error})"))?;
     // What we speak once the connection is encrypted
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    // Our order of the ciphers instead of the client's
+    config.ignore_client_order = prefer_aes_128;
 
     Ok(Arc::new(config))
 }

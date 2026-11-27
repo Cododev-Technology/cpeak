@@ -954,7 +954,10 @@ impl Cpeak {
         }
 
         // Read the key and the certificate once at app startup.
-        let https = options.https.map(resolve_https_options);
+        let prefer_aes_128 = options.https_prefer_aes_128;
+        let https = options
+            .https
+            .map(|https| resolve_https_options(https, prefer_aes_128));
 
         // Where the lines of the log go, once at app startup.
         let log = options.log.map(internal::log::start);
