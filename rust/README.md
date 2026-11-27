@@ -1138,7 +1138,7 @@ let user: User = cpeak::from_value(req.body.clone())?;
 
 The keys of a JSON object stay in the order they were added, like in JavaScript: `json!({ "zebra": 1, "apple": 2 })` is sent as `{"zebra":1,"apple":2}`, and `req.body` has its keys in the order the client sent them. That is Cpeak's `preserve_order` feature, which is on by default. Without it (`default-features = false`), the keys are sorted by name, and building and parsing a JSON object is a bit faster: about a fifth of a microsecond for an object of 12 keys.
 
-JSON is read and written by [sonic-rs](https://github.com/cloudwego/sonic-rs), which gives the exact same output as serde_json, just faster.
+JSON is read by [sonic-rs](https://github.com/cloudwego/sonic-rs) and written by Cpeak's own serializer. Both give the exact same result as serde_json, just faster: for a typical response, `res.json()` runs 2.5 times fewer instructions than serde_json or sonic-rs.
 
 #### render
 

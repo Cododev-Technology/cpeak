@@ -1,9 +1,10 @@
-// JSON.stringify() and JSON.parse() for res.json() and parse_json(). We use sonic-rs, a SIMD
-// JSON library (the Rust counterpart of RapidJSON and simdjson):
-// - It writes the exact same bytes as serde_json, just faster.
-// - It parses into the same serde_json::Value (req.body), faster, and with correctly rounded
-//   floats like JavaScript's JSON.parse(). Like serde_json, it refuses bodies that nest more
-//   than 128 levels deep, so a malicious body can't overflow the stack.
+// JSON.stringify() and JSON.parse() for res.json() and parse_json():
+// - res.json() writes with our own serializer (json_writer.rs), which writes the exact same
+//   bytes as serde_json, faster. What it can't write is left to serde_json.
+// - parse_json() uses sonic-rs, a SIMD JSON library (the Rust counterpart of RapidJSON and
+//   simdjson). It parses into the same serde_json::Value (req.body), faster, and with correctly
+//   rounded floats like JavaScript's JSON.parse(). Like serde_json, it refuses bodies that nest
+//   more than 128 levels deep, so a malicious body can't overflow the stack.
 
 use std::cell::RefCell;
 
@@ -12,6 +13,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::internal::errors::CpeakError;
+use crate::internal::json_writer;
 
 thread_local! {
     // The JSON is written here first and then copied out, so a big response doesn't have to
@@ -28,18 +30,18 @@ pub(crate) fn stringify(value: &impl Serialize) -> Result<Bytes, CpeakError> {
             return Ok(Bytes::from(serde_json::to_vec(value)?));
         };
         buffer.clear();
-        let written = sonic_rs::to_writer(&mut *buffer, value);
-        let json = match written {
-            // sonic-rs doesn't know serde_json's RawValue and arbitrary precision numbers (optional
-            // serde_json features). They'd show up as "$serde_json::private::" keys, so we let
-            // serde_json write those.
+        let json = match json_writer::write(&mut buffer, value) {
+            // serde_json's RawValue and arbitrary precision numbers (optional serde_json
+            // features) would show up as "$serde_json::private::" keys, so serde_json writes those
             Ok(()) if uses_serde_json_private_types(&buffer) => {
                 Bytes::from(serde_json::to_vec(value)?)
             }
             Ok(()) => Bytes::copy_from_slice(&buffer),
-            Err(error) => {
+            // A key that isn't a string or a number, or a value that failed: serde_json gives
+            // the same output or error it always gives
+            Err(_) => {
                 buffer.clear();
-                return Err(error.into());
+                Bytes::from(serde_json::to_vec(value)?)
             }
         };
         if buffer.capacity() > MAX_KEPT_BUFFER {
