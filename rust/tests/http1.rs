@@ -5,6 +5,9 @@
 // - a body that comes in pieces, after the head, is read whole: body_in_pieces
 // - a chunked body (with an extension and trailers, even one byte at a time) is read whole:
 //   chunked_body, chunked_body_byte_by_byte
+// - chunked bodies that come in whole with their heads, one after the other (empty, of one
+//   chunk, of more), each get theirs and leave the next request as it is: chunked_bodies_in_one_go
+// - a broken chunked body that came in whole is still refused: broken_chunked_body
 // - a request whose body length can't be told for sure is refused: unclear_length
 // - a head that's too big is refused with a 431: too_big_head
 // - a broken request line is refused with a 400: broken_request_line
@@ -247,6 +250,37 @@ fn chunked_body_byte_by_byte() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(read_response(&mut stream).1, "hello world");
+}
+
+#[test]
+fn chunked_bodies_in_one_go() {
+    let mut stream = connect();
+    let mut requests = CHUNKED.to_vec();
+    requests.extend_from_slice(
+        b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+    );
+    requests.extend_from_slice(
+        b"POST /sum?a=1&b=2 HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n20\r\n0\r\n\r\n",
+    );
+    requests.extend_from_slice(b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n");
+    stream.write_all(&requests).unwrap();
+    assert_eq!(read_response(&mut stream).1, "hello world");
+    assert_eq!(read_response(&mut stream).1, "");
+    assert_eq!(read_response(&mut stream).1, "23");
+    assert_eq!(read_response(&mut stream).1, "hello");
+}
+
+#[test]
+fn broken_chunked_body() {
+    for request in [
+        &b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n0\r\n\r\n"[..],
+        b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n",
+    ] {
+        let mut stream = connect();
+        stream.write_all(request).unwrap();
+        let response = read_all(&mut stream);
+        assert!(!response.contains("200 OK"), "{response}");
+    }
 }
 
 #[test]

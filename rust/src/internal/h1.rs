@@ -468,6 +468,43 @@ impl Chunked {
     }
 }
 
+// A chunked body that came in whole with the head of its request (the usual case for a small
+// one): how many bytes of `input` it took, and its data. None when not all of it is here yet,
+// or when it's invalid: the connection then reads it through a channel as usual, and finds out
+// what's wrong with it there.
+fn whole_chunked_body(input: &[u8]) -> Option<(usize, Bytes)> {
+    let mut decoder = Chunked::Size { size: 0, digits: 0 };
+    let mut at = 0;
+    // The data of the first chunk, and all of it together once there is a second one
+    let mut first: Option<(usize, usize)> = None;
+    let mut joined: Vec<u8> = Vec::new();
+    while !decoder.is_done() {
+        if at == input.len() {
+            return None;
+        }
+        let (used, data) = decoder.decode(&input[at..]).ok()?;
+        if let Some((start, end)) = data {
+            let (start, end) = (at + start, at + end);
+            match first {
+                None => first = Some((start, end)),
+                Some((first_start, first_end)) => {
+                    if joined.is_empty() {
+                        joined.extend_from_slice(&input[first_start..first_end]);
+                    }
+                    joined.extend_from_slice(&input[start..end]);
+                }
+            }
+        }
+        at += used;
+    }
+    let body = match first {
+        _ if !joined.is_empty() => Bytes::from(joined),
+        Some((start, end)) => Bytes::copy_from_slice(&input[start..end]),
+        None => Bytes::new(),
+    };
+    Some((at, body))
+}
+
 // What's left to read of a request body
 enum Decoder {
     Length(u64),
@@ -876,12 +913,21 @@ impl<T: Read + Write + Unpin> Connection<T> {
         // The body. When all of it came in with the head (the usual case for a small one),
         // the request gets it as it is. Otherwise it comes through a channel, read off the
         // socket as the handlers ask for it.
+        let whole_chunked = match head.body {
+            BodyLength::Chunked => whole_chunked_body(&self.read[self.read_at..]),
+            _ => None,
+        };
         let body = match head.body {
             BodyLength::None => RequestBody::empty(),
             BodyLength::Known(length) if (self.read.len() - self.read_at) as u64 >= length => {
                 let end = self.read_at + length as usize;
                 let body = Bytes::copy_from_slice(&self.read[self.read_at..end]);
                 self.read_at = end;
+                RequestBody::full(body)
+            }
+            BodyLength::Chunked if whole_chunked.is_some() => {
+                let (size, body) = whole_chunked.unwrap_or_default();
+                self.read_at += size;
                 RequestBody::full(body)
             }
             length => {
@@ -900,9 +946,11 @@ impl<T: Read + Write + Unpin> Connection<T> {
                 RequestBody::connection(channel)
             }
         };
+        // Nothing else came with the request: the read buffer goes back to the worker's spare
+        // ones right away, rather than wait with the connection for as long as the handlers
+        // take (a request that waits on a timer or a database would keep 16KB the whole time)
         if self.read_at == self.read.len() {
-            self.read.clear();
-            self.read_at = 0;
+            self.release_read_buffer();
         }
 
         let mut http = http::Request::new(body);
