@@ -219,8 +219,14 @@ impl<T: hyper::rt::Read + hyper::rt::Write + Unpin> TlsSocket<T> {
 
     // Lets rustls take in what came from the client, until it needs more or can encrypt.
     // `encrypt` is called with the data to encrypt once it can, and gives back how much of it
-    // it encrypted.
-    fn process(&mut self, mut encrypt: Option<&[u8]>) -> io::Result<(Needs, usize)> {
+    // it encrypted. What rustls decrypts goes straight into `read` (the reader's own buffer),
+    // for as long as it fits there and nothing waits in `plaintext` before it: one copy fewer
+    // than going through `plaintext`.
+    fn process(
+        &mut self,
+        mut encrypt: Option<&[u8]>,
+        mut read: Option<&mut ReadBufCursor<'_>>,
+    ) -> io::Result<(Needs, usize)> {
         loop {
             let Self {
                 tls,
@@ -238,9 +244,19 @@ impl<T: hyper::rt::Read + hyper::rt::Write + Unpin> TlsSocket<T> {
                     while let Some(record) = traffic.next_record() {
                         let record = record.map_err(tls_error)?;
                         discard += record.discard;
-                        let room = plaintext.room(record.payload.len());
-                        room[..record.payload.len()].copy_from_slice(record.payload);
-                        plaintext.filled(record.payload.len());
+                        let payload = record.payload;
+                        match read.as_deref_mut() {
+                            Some(read)
+                                if plaintext.is_empty() && payload.len() <= read.remaining() =>
+                            {
+                                read.put_slice(payload)
+                            }
+                            _ => {
+                                let room = plaintext.room(payload.len());
+                                room[..payload.len()].copy_from_slice(payload);
+                                plaintext.filled(payload.len());
+                            }
+                        }
                     }
                 }
                 ConnectionState::EncodeTlsData(mut encode) => {
@@ -356,7 +372,13 @@ impl<T: hyper::rt::Read + hyper::rt::Write + Unpin> hyper::rt::Read for TlsSocke
             if this.ended || buf.remaining() == 0 {
                 return Poll::Ready(Ok(()));
             }
-            let (needs, _) = this.process(None)?;
+            let room = buf.remaining();
+            let (needs, _) = this.process(None, Some(&mut buf))?;
+            if buf.remaining() < room {
+                // Decrypted right into the reader's buffer (and maybe more into `plaintext`,
+                // for the next read)
+                return Poll::Ready(Ok(()));
+            }
             if !this.plaintext.is_empty() || this.ended {
                 continue;
             }
@@ -390,7 +412,7 @@ impl<T: hyper::rt::Read + hyper::rt::Write + Unpin> hyper::rt::Write for TlsSock
         // A part of it at a time. All of a big body at once would be in memory a second time,
         // encrypted, for as long as the client takes to download it.
         let buf = &buf[..buf.len().min(MAX_ENCRYPTED_AT_ONCE)];
-        match this.process(Some(buf))? {
+        match this.process(Some(buf), None)? {
             (Needs::Nothing, written) if written > 0 => Poll::Ready(Ok(written)),
             // The handshake isn't done, which can't be once the client sent a request
             _ => Poll::Ready(Err(io::ErrorKind::NotConnected.into())),
