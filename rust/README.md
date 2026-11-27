@@ -567,6 +567,8 @@ let mut server = Cpeak::new(CpeakOptions {
 });
 ```
 
+For gzip at level 1 or 2, turn on Cpeak's `isal` feature (`cpeak = { version = "0.6", features = ["isal"] }`) to compress with Intel's ISA-L (its levels 1 and 2) instead of libdeflate. For a JSON response of a few KB, ISA-L's level 1 is about 1.3 times as fast as libdeflate's (for a body about 1% bigger), and its level 2 takes as long as its level 1 for a body about 1.5% smaller, about twice as fast as libdeflate's level 2. It applies to the bodies Cpeak has in memory (like `res.json()`'s). ISA-L is C and assembly, so building it takes `nasm`, `autoconf`, `automake` and `libtool` (on Debian and Ubuntu: `apt-get install nasm autoconf automake libtool`).
+
 For arbitrary payloads, like a `Vec<u8>`, `String`, or `Readable` stream, use `res.compress`:
 
 ```rust
