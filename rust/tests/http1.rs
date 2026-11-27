@@ -25,6 +25,10 @@
 // - the trailers of a response go out when the client takes trailers and the response announced
 //   them, and only then: response_trailers
 // - the responses carry a Date header: date_header
+// - the framing headers a handler sets itself (a Content-Length for a streamed body, a wrong
+//   one, a Transfer-Encoding, one for a HEAD) go out as HTTP/1.1 wants, once: framing_headers
+// - the query and the route parameters of a request (whose maps the worker reuses) don't carry
+//   over to the next one: query_and_params_one_after_the_other
 // - a big body (sent as it is, not copied into the write buffer) comes out whole and in order,
 //   streamed or not, and the next response comes after it: big_bodies
 // - a request split in two at any byte (between a CR and its LF, in the middle of a length or
@@ -102,6 +106,29 @@ fn app() -> Cpeak {
     });
 
     server.route("get", "/empty", async |_req, res| res.status(204).end(""));
+
+    server.route("get", "/echo-query/:name", async |req, res| {
+        res.json(cpeak::json!({ "params": req.params, "query": req.query }))
+    });
+
+    // Framing headers set by the handler
+    server.route("get", "/own-length", async |_req, res| {
+        res.set_header("Content-Length", 5);
+        res.write("hel").await?;
+        res.end("lo")
+    });
+    server.route("get", "/wrong-length", async |_req, res| {
+        res.set_header("Content-Length", 999).end("hello")
+    });
+    server.route("get", "/own-encoding", async |_req, res| {
+        res.set_header("Transfer-Encoding", "chunked").end("hello")
+    });
+    server.route("head", "/own-length", async |_req, res| {
+        res.set_header("Content-Length", 100).end("")
+    });
+    server.route("get", "/empty-with-length", async |_req, res| {
+        res.set_header("Content-Length", 5).status(204).end("")
+    });
     server.route("get", "/same", async |_req, res| res.status(304).end(""));
 
     server.route("get", "/stream", async |_req, res| {
@@ -389,6 +416,101 @@ fn no_body_statuses() {
     assert_eq!(status_of(&head), "HTTP/1.1 304 Not Modified");
     assert_eq!(body, "");
     assert_eq!(read_response(&mut stream).1, "hello");
+}
+
+// The values of a header in a response head, lowercased
+fn values_of(head: &str, name: &str) -> Vec<String> {
+    head.lines()
+        .filter_map(|line| {
+            let (header, value) = line.split_once(':')?;
+            header
+                .eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_lowercase())
+        })
+        .collect()
+}
+
+#[test]
+fn framing_headers() {
+    let mut stream = connect();
+    for (path, length, body) in [
+        ("/own-length", "5", "hello"),
+        ("/wrong-length", "5", "hello"),
+        ("/own-encoding", "5", "hello"),
+    ] {
+        stream
+            .write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+            .unwrap();
+        let (head, got) = read_response(&mut stream);
+        assert_eq!(
+            values_of(&head, "content-length"),
+            [length],
+            "{path}: {head}"
+        );
+        assert!(
+            values_of(&head, "transfer-encoding").is_empty(),
+            "{path}: {head}"
+        );
+        assert_eq!(got, body, "{path}");
+    }
+
+    // A HEAD keeps the length its handler gave, and has no body
+    stream
+        .write_all(b"HEAD /own-length HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    let mut raw = Vec::new();
+    let mut byte = [0u8; 1];
+    while !raw.ends_with(b"\r\n\r\n") {
+        stream.read_exact(&mut byte).unwrap();
+        raw.push(byte[0]);
+    }
+    let head = String::from_utf8(raw).unwrap();
+    assert_eq!(values_of(&head, "content-length"), ["100"], "{head}");
+
+    // A 204 has no length, whatever the handler set
+    stream
+        .write_all(b"GET /empty-with-length HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    let (head, body) = read_response(&mut stream);
+    assert_eq!(status_of(&head), "HTTP/1.1 204 No Content");
+    assert!(values_of(&head, "content-length").is_empty(), "{head}");
+    assert_eq!(body, "");
+
+    // And the connection is still good
+    stream
+        .write_all(b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    assert_eq!(read_response(&mut stream).1, "hello");
+}
+
+#[test]
+fn query_and_params_one_after_the_other() {
+    let mut stream = connect();
+    for (path, expected) in [
+        (
+            "/echo-query/first?a=1&b=two+words&dup=x&dup=y",
+            serde_json::json!({ "params": { "name": "first" }, "query": { "a": "1", "b": "two words", "dup": "y" } }),
+        ),
+        (
+            "/echo-query/se%20cond?c=%33",
+            serde_json::json!({ "params": { "name": "se cond" }, "query": { "c": "3" } }),
+        ),
+        (
+            "/echo-query/third",
+            serde_json::json!({ "params": { "name": "third" }, "query": {} }),
+        ),
+        (
+            "/echo-query/bad%ZZ?d",
+            serde_json::json!({ "params": { "name": "bad%ZZ" }, "query": { "d": "" } }),
+        ),
+    ] {
+        stream
+            .write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+            .unwrap();
+        let (_, body) = read_response(&mut stream);
+        let got: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(got, expected, "{path}");
+    }
 }
 
 #[test]

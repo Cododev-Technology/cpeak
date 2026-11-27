@@ -298,6 +298,11 @@ impl CpeakRequest {
         self.url_in_uri = true;
     }
 
+    // The URL's string, for the worker to use again once the request is done (see string_maps)
+    pub(crate) fn take_url(&mut self) -> String {
+        std::mem::take(&mut self.url)
+    }
+
     // Moves the whole request out, for the rest of the request under a tower Layer. What stays
     // behind keeps the method and the URL, for the request log, until the request comes back.
     pub(crate) fn take_whole(&mut self) -> CpeakRequest {

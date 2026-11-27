@@ -22,7 +22,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::{Method, Response, StatusCode, Version};
 use hyper::rt::{Read, ReadBuf, Write};
@@ -32,6 +32,7 @@ use crate::internal::header_maps;
 use crate::internal::server::{
     handle_request, serve_requests, Handling, ResponseBody, ResponseSlot, Worker,
 };
+use crate::internal::string_maps;
 
 // The most headers a request can have, and the biggest its head can be. Past those, the client
 // gets a 431 Request Header Fields Too Large.
@@ -84,6 +85,36 @@ fn give_back(mut buffer: Vec<u8>) {
             spare.push(buffer);
         }
     });
+}
+
+// The heads of the requests, and their bodies when they're small, are copied out of the read
+// buffer into a chunk of memory that the worker's requests share, one after the other, instead
+// of into an allocation each (two, for a head: its header values make it a shared buffer).
+// A chunk is freed once nothing in it is used anymore, so a request that is still running
+// keeps at most CHUNK_SIZE alive.
+const CHUNK_SIZE: usize = 16 * 1024;
+const MAX_IN_CHUNK: usize = 2048;
+
+thread_local! {
+    static CHUNK: RefCell<BytesMut> = RefCell::new(BytesMut::new());
+}
+
+fn copy_out(data: &[u8]) -> Bytes {
+    if data.len() > MAX_IN_CHUNK {
+        return Bytes::copy_from_slice(data);
+    }
+    CHUNK
+        .try_with(|chunk| {
+            let mut chunk = chunk.try_borrow_mut().ok()?;
+            if chunk.capacity() < data.len() {
+                *chunk = BytesMut::with_capacity(CHUNK_SIZE);
+            }
+            chunk.extend_from_slice(data);
+            Some(chunk.split().freeze())
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| Bytes::copy_from_slice(data))
 }
 
 // The Date header of the responses. The worker makes it again once a second (refresh_date(),
@@ -188,7 +219,7 @@ fn parse_head(buffer: &[u8]) -> Parsed {
     };
 
     // One copy of the head for all the header values to point into
-    let head = Bytes::copy_from_slice(&buffer[..size]);
+    let head = copy_out(&buffer[..size]);
     let start = buffer.as_ptr() as usize;
 
     // A map that a request before this one gave back (see header_maps)
@@ -281,7 +312,12 @@ fn parse_head(buffer: &[u8]) -> Parsed {
 
     Parsed::Head(Head {
         method,
-        url: path.to_owned(),
+        url: {
+            // A string an earlier request gave back (see string_maps)
+            let mut url = string_maps::take_string();
+            url.push_str(path);
+            url
+        },
         version,
         headers,
         accept_encoding,
@@ -499,7 +535,7 @@ fn whole_chunked_body(input: &[u8]) -> Option<(usize, Bytes)> {
     }
     let body = match first {
         _ if !joined.is_empty() => Bytes::from(joined),
-        Some((start, end)) => Bytes::copy_from_slice(&input[start..end]),
+        Some((start, end)) => copy_out(&input[start..end]),
         None => Bytes::new(),
     };
     Some((at, body))
@@ -921,7 +957,7 @@ impl<T: Read + Write + Unpin> Connection<T> {
             BodyLength::None => RequestBody::empty(),
             BodyLength::Known(length) if (self.read.len() - self.read_at) as u64 >= length => {
                 let end = self.read_at + length as usize;
-                let body = Bytes::copy_from_slice(&self.read[self.read_at..end]);
+                let body = copy_out(&self.read[self.read_at..end]);
                 self.read_at = end;
                 RequestBody::full(body)
             }
@@ -1050,17 +1086,31 @@ impl<T: Read + Write + Unpin> Connection<T> {
     fn write_head(&mut self, response: Response<ResponseBody>) {
         let (parts, body) = response.into_parts();
         let status = parts.status;
-        let mut headers = parts.headers;
+        let headers = parts.headers;
 
         let no_body = status.is_informational()
             || status == StatusCode::NO_CONTENT
             || status == StatusCode::NOT_MODIFIED;
-        if headers
-            .get(header::CONNECTION)
-            .is_some_and(|value| has_token(value.as_bytes(), b"close"))
-        {
+        // The headers that decide how the response goes out, in one look at all of them (a
+        // response has a few), instead of looking each one up
+        let mut connection: Option<&HeaderValue> = None;
+        let mut content_length: Option<&HeaderValue> = None;
+        let mut has_date = false;
+        for (name, value) in headers.iter() {
+            if *name == header::CONNECTION {
+                connection.get_or_insert(value);
+            } else if *name == header::CONTENT_LENGTH {
+                content_length.get_or_insert(value);
+            } else if *name == header::DATE {
+                has_date = true;
+            }
+        }
+        let has_connection = connection.is_some();
+        if connection.is_some_and(|value| has_token(value.as_bytes(), b"close")) {
             self.keep_alive = false;
         }
+        let has_content_length = content_length.is_some();
+        let content_length = content_length.and_then(|value| parse_length(value.as_bytes()));
 
         let full = match &body {
             ResponseBody::Full(body) => Some(body.as_ref().map_or(0, |body| body.len()) as u64),
@@ -1068,42 +1118,46 @@ impl<T: Read + Write + Unpin> Connection<T> {
             ResponseBody::Stream(_) => None,
         };
 
+        // What of the headers' own framing goes out, and what we write in its place. Our
+        // Content-Length is written as it is, not made into a header value (which takes two
+        // allocations) and put in the map.
+        let mut skip_length = false;
+        let mut skip_encoding = false;
+        let mut length_line: Option<u64> = None;
+        let mut chunked_line = false;
         let framing = if no_body {
             if status != StatusCode::NOT_MODIFIED {
-                headers.remove(header::CONTENT_LENGTH);
-                headers.remove(header::TRANSFER_ENCODING);
+                skip_length = true;
+                skip_encoding = true;
             }
             Framing::Done
         } else if let Some(length) = full {
-            headers.remove(header::TRANSFER_ENCODING);
-            if !self.is_head || !headers.contains_key(header::CONTENT_LENGTH) {
-                headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+            skip_encoding = true;
+            if !self.is_head || !has_content_length {
+                skip_length = true;
+                length_line = Some(length);
             }
             Framing::Done
-        } else if let Some(length) = headers
-            .get(header::CONTENT_LENGTH)
-            .and_then(|value| parse_length(value.as_bytes()))
-        {
-            headers.remove(header::TRANSFER_ENCODING);
+        } else if let Some(length) = content_length {
+            skip_encoding = true;
             Framing::Length(length)
         } else if let Some(length) = match &body {
             ResponseBody::Http(body) => body.size_hint().exact(),
             _ => None,
         } {
-            headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+            skip_length = true;
+            length_line = Some(length);
             Framing::Length(length)
         } else if self.version == Version::HTTP_11 {
-            headers.insert(
-                header::TRANSFER_ENCODING,
-                HeaderValue::from_static("chunked"),
-            );
+            skip_encoding = true;
+            chunked_line = true;
             Framing::Chunked(if self.takes_trailers {
                 announced_trailers(&headers)
             } else {
                 Vec::new()
             })
         } else {
-            headers.remove(header::TRANSFER_ENCODING);
+            skip_encoding = true;
             self.keep_alive = false;
             Framing::UntilClose
         };
@@ -1125,19 +1179,32 @@ impl<T: Read + Write + Unpin> Connection<T> {
         let out = self.write_buffer();
         write_status_line(out, status);
         for (name, value) in headers.iter() {
+            if (skip_length && *name == header::CONTENT_LENGTH)
+                || (skip_encoding && *name == header::TRANSFER_ENCODING)
+            {
+                continue;
+            }
             out.extend_from_slice(name.as_str().as_bytes());
             out.extend_from_slice(b": ");
             out.extend_from_slice(value.as_bytes());
             out.extend_from_slice(b"\r\n");
         }
-        if !headers.contains_key(header::CONNECTION) {
+        if let Some(length) = length_line {
+            out.extend_from_slice(b"content-length: ");
+            out.extend_from_slice(itoa::Buffer::new().format(length).as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+        if chunked_line {
+            out.extend_from_slice(b"transfer-encoding: chunked\r\n");
+        }
+        if !has_connection {
             if !keep_alive {
                 out.extend_from_slice(b"connection: close\r\n");
             } else if version == Version::HTTP_10 {
                 out.extend_from_slice(b"connection: keep-alive\r\n");
             }
         }
-        if !headers.contains_key(header::DATE) {
+        if !has_date {
             write_date(out);
         }
         out.extend_from_slice(b"\r\n");
@@ -1311,8 +1378,7 @@ impl<T: Read + Write + Unpin> Connection<T> {
                                     return Poll::Ready(Ok(false));
                                 }
                             } else {
-                                let chunk =
-                                    Bytes::copy_from_slice(&self.read[start + from..start + to]);
+                                let chunk = copy_out(&self.read[start + from..start + to]);
                                 in_body.channel.send(Ok(Some(chunk)), cx.waker());
                                 return Poll::Ready(Ok(true));
                             }

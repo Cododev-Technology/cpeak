@@ -41,6 +41,7 @@ use crate::internal::h1;
 use crate::internal::log;
 use crate::internal::shutdown;
 use crate::internal::socket;
+use crate::internal::string_maps;
 use crate::internal::timers;
 use crate::internal::tls;
 use crate::internal::types::ResolvedCompressionConfig;
@@ -1423,6 +1424,12 @@ pub(crate) fn handle_request(
                 _ => break,
             }
         }
+
+        // The maps of the query string and of the route parameters, with their strings, go
+        // back to the worker for the next request (see string_maps)
+        string_maps::give_back(std::mem::take(&mut req.query));
+        string_maps::give_back(std::mem::take(&mut req.params));
+        string_maps::give_back_string(req.take_url());
     })
 }
 
