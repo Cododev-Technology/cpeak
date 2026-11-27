@@ -269,6 +269,7 @@ dependencies = [
  "itoa",
  "libc",
  "libdeflater",
+ "libmimalloc-sys",
  "memchr",
  "mimalloc",
  "pbkdf2",

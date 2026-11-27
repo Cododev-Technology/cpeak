@@ -183,9 +183,12 @@ enum Parsed {
 }
 
 fn parse_head(buffer: &[u8]) -> Parsed {
-    let mut raw_headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
-    let mut request = httparse::Request::new(&mut raw_headers);
-    let size = match request.parse(buffer) {
+    // Left uninitialized: httparse writes the headers it finds, and the request sees only those
+    // (setting all of them to empty first would write 3KB for every request)
+    let mut raw_headers =
+        [const { std::mem::MaybeUninit::<httparse::Header>::uninit() }; MAX_HEADERS];
+    let mut request = httparse::Request::new(&mut []);
+    let size = match request.parse_with_uninit_headers(buffer, &mut raw_headers) {
         Ok(httparse::Status::Complete(size)) => size,
         Ok(httparse::Status::Partial) => {
             return if buffer.len() > MAX_HEAD_SIZE {

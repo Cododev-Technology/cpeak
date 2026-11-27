@@ -945,7 +945,21 @@ fn run_worker(app: Arc<Cpeak>, connections: Connections) {
         let serve = {
             let worker = worker.clone();
             move |stream, remote_address| {
-                tokio::task::spawn_local(serve_connection(worker.clone(), stream, remote_address));
+                // Each kind of connection in a task of its own size: a connection's task is
+                // as big as the state of what serves it, and the TLS one is bigger
+                if worker.app.https.is_some() {
+                    tokio::task::spawn_local(serve_tls_connection(
+                        worker.clone(),
+                        stream,
+                        remote_address,
+                    ));
+                } else {
+                    tokio::task::spawn_local(serve_connection(
+                        worker.clone(),
+                        stream,
+                        remote_address,
+                    ));
+                }
             }
         };
 
@@ -1061,31 +1075,25 @@ async fn serve_connection(worker: Rc<Worker>, stream: StdTcpStream, remote_addre
     let Ok(socket) = socket::Socket::new(stream) else {
         return;
     };
-
-    if worker.app.https.is_some() {
-        if let Some(serving) = serve_over_tls(worker, socket, remote_address) {
-            serving.await;
-        }
-        return;
-    }
-
     h1::serve(worker, socket, remote_address).await;
 }
 
-// An HTTPS server: the connection reads and writes through the TLS layer. It's in a box of its
-// own, so the connections of a plain HTTP server don't take the room it needs, and it's made
-// here, outside of the async fn, so the TLS layer isn't kept a second time in its state.
-fn serve_over_tls<T>(
+// An HTTPS server's connection: it reads and writes through the TLS layer
+async fn serve_tls_connection(
     worker: Rc<Worker>,
-    socket: T,
+    stream: StdTcpStream,
     remote_address: SocketAddr,
-) -> Option<Pin<Box<dyn Future<Output = ()>>>>
-where
-    T: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
-{
-    let https = worker.app.https.as_ref()?;
-    let socket = tls::TlsSocket::new(socket, https).ok()?;
-    Some(Box::pin(h1::serve(worker, socket, remote_address)))
+) {
+    let Some(https) = worker.app.https.as_ref() else {
+        return;
+    };
+    let Ok(socket) = socket::Socket::new(stream) else {
+        return;
+    };
+    let Ok(socket) = tls::TlsSocket::new(socket, https) else {
+        return;
+    };
+    h1::serve(worker, socket, remote_address).await;
 }
 
 // Serves the requests of a connection with hyper, one after the other, until it closes or is

@@ -35,6 +35,8 @@ serde_json = "1"
 sonic-rs = "0.5"
 memchr = "2"
 mimalloc = { version = "0.1", default-features = false, optional = true }
+# mimalloc's C functions, called directly (see internal/allocator.rs)
+libmimalloc-sys = { version = "0.1", default-features = false, optional = true }
 # zlib-rs: a pure Rust zlib that compresses faster than flate2's default backend
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 brotli = "8"
@@ -67,7 +69,7 @@ default = ["mimalloc", "preserve_order"]
 # req.headers, parsing a JSON body, ...) allocates memory, and mimalloc does that a lot faster
 # than the system allocator, especially with many threads. Only one allocator can be set per
 # program, so turn this off (default-features = false) if your app sets its own #[global_allocator].
-mimalloc = ["dep:mimalloc"]
+mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
 # Keep the keys of a JSON object in the order they were added, like JavaScript does:
 # json!({ "zebra": 1, "apple": 2 }) is sent as {"zebra":1,"apple":2}, and req.body has its keys
 # in the order the client sent them. Without it, they are sorted by name.

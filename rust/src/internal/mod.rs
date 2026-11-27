@@ -1,3 +1,5 @@
+#[cfg(feature = "mimalloc")]
+pub(crate) mod allocator;
 pub(crate) mod body;
 pub(crate) mod compression;
 pub(crate) mod crypto;

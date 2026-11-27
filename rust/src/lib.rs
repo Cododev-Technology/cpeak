@@ -5,7 +5,7 @@ pub mod utils;
 // The `mimalloc` feature (see Cargo.toml): a faster memory allocator for the whole program
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: internal::allocator::Mimalloc = internal::allocator::Mimalloc;
 
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
