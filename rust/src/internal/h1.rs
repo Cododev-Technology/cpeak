@@ -91,7 +91,8 @@ fn give_back(mut buffer: Vec<u8>) {
 // buffer into a chunk of memory that the worker's requests share, one after the other, instead
 // of into an allocation each (two, for a head: its header values make it a shared buffer).
 // A chunk is freed once nothing in it is used anymore, so a request that is still running
-// keeps at most CHUNK_SIZE alive.
+// keeps at most CHUNK_SIZE alive. So does an app that holds on to a header value or a small body
+// itself, however small (the README says to keep a copy instead).
 const CHUNK_SIZE: usize = 16 * 1024;
 const MAX_IN_CHUNK: usize = 2048;
 

@@ -277,6 +277,8 @@ server.route("get", "/whoami", async |req, res| {
 
 `req.header()` gives the first value of a header, as text, and `req.headers()` all of them, as an `http::HeaderMap`: the same type that hyper, axum and tower use. Cpeak gives you the `http` crate as `cpeak::http`, so you don't need to add it yourself.
 
+If you keep something of a request for longer than the request itself (in a cache, for example), keep a copy of it: `req.header("x-tag").map(str::to_owned)` for a header, or `chunk.to_vec()` for a chunk of the body. A `HeaderValue` or a `Bytes` that you clone isn't a copy. It points into memory shared with other requests, so even a small one can keep 16KB from being freed.
+
 ### Reading the Request Body
 
 A JSON body is read and parsed for you by [parse_json](#parse_json). For any other body, like plain text or a file upload, use `req.chunk()`. It's what `req.on("data", ...)` is in Node.js: every call gives you the next chunk of the body, and `None` once the whole body has been read.
