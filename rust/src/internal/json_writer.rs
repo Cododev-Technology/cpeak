@@ -8,9 +8,8 @@
 // writes a key with its comma, quotes and colon in one go, which takes 2.5 times fewer
 // instructions for a typical response.
 //
-// Anything it can't write (a map key that isn't a string or a number, a Serialize impl that
-// fails) is left to serde_json (see json.rs), so the errors and the odd cases stay exactly
-// serde_json's.
+// Anything it can't write (a map key that can't be a JSON key, a Serialize impl that fails) is
+// left to serde_json (see json.rs), so the errors stay exactly serde_json's.
 
 use std::fmt;
 
@@ -555,8 +554,8 @@ impl ser::SerializeStructVariant for Compound<'_, '_> {
     }
 }
 
-// The key of a map: a string, or a number or a char written as a string (like serde_json).
-// Anything else is left to serde_json.
+// The key of a map: a string, or a number, a bool or a char written as a string (like
+// serde_json). Anything else is an error in serde_json, which is left to give it.
 struct MapKey<'a> {
     out: &'a mut Vec<u8>,
 }
@@ -619,16 +618,31 @@ impl ser::Serializer for MapKey<'_> {
         value.serialize(self)
     }
 
-    fn serialize_bool(self, _value: bool) -> Result<(), Error> {
-        Err(Error)
+    fn serialize_bool(self, value: bool) -> Result<(), Error> {
+        self.out
+            .extend_from_slice(if value { b"\"true\"" } else { b"\"false\"" });
+        Ok(())
     }
 
-    fn serialize_f32(self, _value: f32) -> Result<(), Error> {
-        Err(Error)
+    // NaN and the infinities can't be keys
+    fn serialize_f32(self, value: f32) -> Result<(), Error> {
+        if !value.is_finite() {
+            return Err(Error);
+        }
+        self.out.push(b'"');
+        write_f32(self.out, value);
+        self.out.push(b'"');
+        Ok(())
     }
 
-    fn serialize_f64(self, _value: f64) -> Result<(), Error> {
-        Err(Error)
+    fn serialize_f64(self, value: f64) -> Result<(), Error> {
+        if !value.is_finite() {
+            return Err(Error);
+        }
+        self.out.push(b'"');
+        write_f64(self.out, value);
+        self.out.push(b'"');
+        Ok(())
     }
 
     fn serialize_bytes(self, _value: &[u8]) -> Result<(), Error> {
@@ -639,8 +653,8 @@ impl ser::Serializer for MapKey<'_> {
         Err(Error)
     }
 
-    fn serialize_some<T: Serialize + ?Sized>(self, _value: &T) -> Result<(), Error> {
-        Err(Error)
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<(), Error> {
+        value.serialize(self)
     }
 
     fn serialize_unit(self) -> Result<(), Error> {

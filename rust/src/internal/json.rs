@@ -37,8 +37,8 @@ pub(crate) fn stringify(value: &impl Serialize) -> Result<Bytes, CpeakError> {
                 Bytes::from(serde_json::to_vec(value)?)
             }
             Ok(()) => Bytes::copy_from_slice(&buffer),
-            // A key that isn't a string or a number, or a value that failed: serde_json gives
-            // the same output or error it always gives
+            // A key that can't be a JSON key, or a value that failed: serde_json gives the same
+            // error it always gives
             Err(_) => {
                 buffer.clear();
                 Bytes::from(serde_json::to_vec(value)?)

@@ -11,14 +11,19 @@
 // - the four kinds of enum variants: "enums"
 // - Option, (), unit, newtype and tuple structs: "structs"
 // - a map with numbers or chars as keys (strings in JSON): "number keys"
-// - a map whose keys can't be JSON keys (bool, float, a struct): the same error or output as
-//   serde_json: "odd keys"
+// - a map with bools, floats or Options as keys (strings in JSON too): "bool keys", "float keys",
+//   "option keys"
+// - a map whose keys can't be JSON keys (a struct, NaN, None): the same error as serde_json:
+//   "struct keys", "NaN keys", "none keys"
 // - bytes (an array of numbers) and chars: "bytes and chars"
 // - a serde_json::Value, keys in their order: "value"
 // - a Serialize impl that fails: res.json() fails too: should_fail_when_the_value_fails
+// - a map with unusual keys isn't a reason to serialize the whole value again:
+//   should_serialize_a_value_with_unusual_keys_once
 mod common;
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{request, serve};
 use cpeak::{cpeak, json, Cpeak, CpeakError};
@@ -31,6 +36,27 @@ enum Shape {
     Circle(f64),
     Line(i32, i32),
     Rect { width: u32, height: u32 },
+}
+
+// A map with floats as keys (they have no order and no hash, so Rust's own maps don't take them)
+struct FloatKeys(&'static [f64]);
+
+impl Serialize for FloatKeys {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().map(|key| (key, *key as f32)))
+    }
+}
+
+// Counts how many times it's serialized
+struct Counted;
+
+static COUNTED: AtomicUsize = AtomicUsize::new(0);
+
+impl Serialize for Counted {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        COUNTED.fetch_add(1, Ordering::SeqCst);
+        serializer.serialize_unit()
+    }
 }
 
 #[derive(Serialize)]
@@ -184,25 +210,25 @@ fn cases() -> Vec<(&'static str, Case)> {
             }),
         ),
         (
-            "odd keys",
-            case(|| {
-                let mut bools = BTreeMap::new();
-                bools.insert(true, 1);
-                bools
-            }),
+            "bool keys",
+            case(|| BTreeMap::from([(true, 1), (false, 2)])),
         ),
         (
-            "odd keys 2",
+            "float keys",
+            case(|| FloatKeys(&[1.5, -2.0, 0.1, 1e300, -0.0])),
+        ),
+        (
+            "option keys",
+            case(|| BTreeMap::from([(Some("a"), 1), (Some("b"), 2)])),
+        ),
+        (
+            "struct keys",
             case(|| BTreeMap::from([(KeyStruct { a: 1 }, 1)])),
         ),
+        ("NaN keys", case(|| FloatKeys(&[1.5, f64::NAN]))),
         (
-            "odd keys 3",
-            case(|| {
-                vec![(1.5f64, 1)]
-                    .into_iter()
-                    .map(|(k, v)| (k.to_string(), v))
-                    .collect::<BTreeMap<_, _>>()
-            }),
+            "none keys",
+            case(|| BTreeMap::from([(None::<u8>, 1), (Some(2), 2)])),
         ),
         (
             "bytes and chars",
@@ -243,6 +269,9 @@ fn app() -> Cpeak {
         value.send(res)
     });
     server.route("get", "/failing", async |_req, res| res.json(Failing));
+    server.route("get", "/counted", async |_req, res| {
+        res.json((Counted, BTreeMap::from([(true, 1)]), FloatKeys(&[0.5])))
+    });
     server.handle_err(async |error: CpeakError, _req, res| {
         res.status(500).end(format!("failed: {}", error.message))
     });
@@ -267,6 +296,13 @@ fn should_write_the_same_json_as_serde_json() {
             );
         }
     }
+}
+
+#[test]
+fn should_serialize_a_value_with_unusual_keys_once() {
+    let response = request(serve(app), "GET", "/counted").send();
+    assert_eq!(response.text(), r#"[null,{"true":1},{"0.5":0.5}]"#);
+    assert_eq!(COUNTED.load(Ordering::SeqCst), 1);
 }
 
 #[test]
