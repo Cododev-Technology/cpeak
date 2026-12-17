@@ -16,6 +16,8 @@
 // - a body the handler doesn't read doesn't get in the way of the next request:
 //   unread_body_then_next_request
 // - a body too big to throw away closes the connection after the response: huge_unread_body
+// - a handler that reads the body after its client left gets an error, and isn't left waiting:
+//   body_of_a_client_that_left
 // - a streamed response goes out in valid chunks: streamed_response
 // - the responses carry a Date header: date_header
 // - a big body (sent as it is, not copied into the write buffer) comes out whole and in order,
@@ -26,10 +28,26 @@ mod common;
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use common::serve;
 use cpeak::{cpeak, Cpeak};
+
+// A handler got an error instead of the body, when its client was gone
+static STOPPED_READING: AtomicBool = AtomicBool::new(false);
+
+// Waits until `flag` is set, for 5 seconds at most
+fn is_set(flag: &AtomicBool) -> bool {
+    let start = Instant::now();
+    while !flag.load(Ordering::SeqCst) {
+        if start.elapsed() > Duration::from_secs(5) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
 
 fn app() -> Cpeak {
     let mut server = cpeak();
@@ -48,6 +66,15 @@ fn app() -> Cpeak {
             body.extend_from_slice(&chunk);
         }
         res.end(body)
+    });
+
+    // Starts its response, and asks for the body a while later
+    server.route("post", "/respond-then-read", async |req, res| {
+        let _ = res.write("one").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _ = res.write("two").await;
+        STOPPED_READING.store(req.chunk().await.is_err(), Ordering::SeqCst);
+        Ok(())
     });
 
     // Doesn't read the body
@@ -351,6 +378,19 @@ fn huge_unread_body() {
     assert_eq!(body, "ignored");
     assert!(head.to_lowercase().contains("connection: close"), "{head}");
     let _ = stream.shutdown(Shutdown::Write);
+}
+
+#[test]
+fn body_of_a_client_that_left() {
+    let mut stream = connect();
+    stream
+        .write_all(b"POST /respond-then-read HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n")
+        .unwrap();
+    // Leaves with the start of the response unread, which resets the connection: the server finds
+    // out when it writes the rest
+    std::thread::sleep(Duration::from_millis(100));
+    drop(stream);
+    assert!(is_set(&STOPPED_READING), "the handler is still waiting");
 }
 
 #[test]

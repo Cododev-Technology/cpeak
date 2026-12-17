@@ -499,6 +499,22 @@ struct InBody {
     expect_continue: bool,
 }
 
+// Whoever reads the body can outlive the connection's interest in it (handlers that finish in a
+// task of their own, when the client left or after their response), and nobody else would ever
+// wake them up. So however the connection lets go of the body, they get its end.
+impl Drop for InBody {
+    fn drop(&mut self) {
+        self.channel.close(if self.decoder.is_done() {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the connection closed before the end of the body",
+            ))
+        });
+    }
+}
+
 // How the body of a response goes out
 enum Framing {
     // All of it is in the write buffer already, or there's none
@@ -588,6 +604,7 @@ where
             // finish in a task of their own
             connection.out = Out::Done;
             connection.handling = None;
+            connection.in_body = None;
             let _ = std::future::poll_fn(|cx| Pin::new(&mut connection.io).poll_shutdown(cx)).await;
         }
         End::Upgrade => {

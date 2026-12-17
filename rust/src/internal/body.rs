@@ -293,6 +293,21 @@ impl BodyChannel {
         Some(false)
     }
 
+    // For the connection: it's done with the body. A reader that still waits for a chunk gets
+    // `end`, unless it was told how the body ended already.
+    pub(crate) fn close(&self, end: io::Result<()>) {
+        let mut state = self.lock();
+        if state.end.is_some() {
+            return;
+        }
+        state.end = Some(end);
+        let reader = state.reader.take();
+        drop(state);
+        if let Some(reader) = reader {
+            reader.wake();
+        }
+    }
+
     // For the connection: the next chunk (Ok(Some)), the end of the body (Ok(None)) or an error.
     // The reader is woken up, unless it's the connection's own task, which reads it next anyway.
     pub(crate) fn send(&self, chunk: io::Result<Option<Bytes>>, connection: &Waker) {
