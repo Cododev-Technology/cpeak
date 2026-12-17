@@ -6,6 +6,8 @@
 // - a chunked body (with an extension and trailers, even one byte at a time) is read whole:
 //   chunked_body, chunked_body_byte_by_byte
 // - a request whose body length can't be told for sure is refused: unclear_length
+// - a chunked body with broken trailers is refused, and what comes after it isn't taken for more
+//   of them: broken_trailers
 // - a head that's too big is refused with a 431: too_big_head
 // - a broken request line is refused with a 400: broken_request_line
 // - a URL that http::Uri doesn't take is refused with a 400, and the ones it takes aren't:
@@ -267,6 +269,52 @@ fn unclear_length() {
             response.starts_with("HTTP/1.1 400 Bad Request"),
             "{response}"
         );
+    }
+}
+
+#[test]
+fn broken_trailers() {
+    for end in [
+        // Lines that end without their CR
+        &b"0\r\n\n"[..],
+        b"0\r\nX-One: 1\n\n",
+        b"0\r\nX-One: 1\n\r\n",
+        // Lines that aren't a header
+        b"0\r\n!!!\r\n\r\n",
+        b"0\r\n: 1\r\n\r\n",
+        b"0\r\nX One: 1\r\n\r\n",
+        b"0\r\n X-One: 1\r\n\r\n",
+        // A CR or a control character in a value
+        b"0\r\nX-One: 1\r2\r\n\r\n",
+        b"0\r\nX-One: \x00\r\n\r\n",
+    ] {
+        for path in ["/echo", "/ignore"] {
+            let mut request = format!(
+                "POST {path} HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n"
+            )
+            .into_bytes();
+            request.extend_from_slice(end);
+            // Read as trailers, this one would disappear, and the one after it get its response
+            request.extend_from_slice(b"GET /sum?a=1&b=2 HTTP/1.1\r\nHost: x\r\n\r\n");
+            request.extend_from_slice(b"GET /sum?a=3&b=4 HTTP/1.1\r\nHost: x\r\n\r\n");
+
+            let mut stream = connect();
+            stream.write_all(&request).unwrap();
+            let response = read_all(&mut stream);
+            let end = end.escape_ascii();
+            // The connection closes (read_all came back) after the response to the first one
+            assert_eq!(
+                response.matches("HTTP/1.1 ").count(),
+                1,
+                "{end}: {response}"
+            );
+            let status = if path == "/echo" {
+                "HTTP/1.1 400 Bad Request"
+            } else {
+                "HTTP/1.1 200 OK"
+            };
+            assert_eq!(status_of(&response), status, "{end}");
+        }
     }
 }
 

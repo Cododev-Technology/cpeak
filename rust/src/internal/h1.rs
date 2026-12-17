@@ -346,9 +346,16 @@ enum Chunked {
     DataLf,
     // At the start of a trailer line, or of the empty line at the end
     Trailer { seen: usize },
-    TrailerLine { seen: usize },
+    TrailerName { seen: usize },
+    TrailerValue { seen: usize },
+    TrailerLf { seen: usize },
     EndLf,
     Done,
+}
+
+// A byte that the name of a header can have
+fn is_token(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -446,22 +453,49 @@ impl Chunked {
                     *self = Chunked::Size { size: 0, digits: 0 };
                     at += 1;
                 }
+                // The trailers are skipped, but each has to be a whole header line. If a line
+                // could be anything, or end without its CR, the next request could pass for
+                // trailers, and a proxy in front of us would disagree on where this one ends.
                 Chunked::Trailer { seen } => {
-                    *self = if byte == b'\r' {
-                        Chunked::EndLf
-                    } else {
-                        Chunked::TrailerLine { seen: *seen + 1 }
+                    *self = match byte {
+                        b'\r' => Chunked::EndLf,
+                        _ if is_token(byte) => Chunked::TrailerName { seen: *seen + 1 },
+                        _ => return Err(invalid("invalid trailer")),
                     };
                     at += 1;
                 }
-                Chunked::TrailerLine { seen } => {
+                Chunked::TrailerName { seen } => {
                     *seen += 1;
                     if *seen > MAX_CHUNK_EXTRAS {
                         return Err(invalid("trailers are too long"));
                     }
-                    if byte == b'\n' {
-                        *self = Chunked::Trailer { seen: *seen };
+                    match byte {
+                        b':' => *self = Chunked::TrailerValue { seen: *seen },
+                        _ if is_token(byte) => {}
+                        _ => return Err(invalid("invalid trailer name")),
                     }
+                    at += 1;
+                }
+                Chunked::TrailerValue { seen } => {
+                    *seen += 1;
+                    if *seen > MAX_CHUNK_EXTRAS {
+                        return Err(invalid("trailers are too long"));
+                    }
+                    match byte {
+                        b'\r' => *self = Chunked::TrailerLf { seen: *seen },
+                        b'\t' => {}
+                        _ if byte.is_ascii_control() => {
+                            return Err(invalid("invalid trailer value"));
+                        }
+                        _ => {}
+                    }
+                    at += 1;
+                }
+                Chunked::TrailerLf { seen } => {
+                    if byte != b'\n' {
+                        return Err(invalid("invalid trailer end"));
+                    }
+                    *self = Chunked::Trailer { seen: *seen };
                     at += 1;
                 }
                 Chunked::EndLf => {
