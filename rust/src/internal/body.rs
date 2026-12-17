@@ -293,6 +293,11 @@ impl BodyChannel {
         Some(false)
     }
 
+    // For the connection: whether the body was dropped before its end
+    pub(crate) fn is_unwanted(&self) -> bool {
+        self.lock().reader_gone
+    }
+
     // For the connection: it's done with the body. A reader that still waits for a chunk gets
     // `end`, unless it was told how the body ended already.
     pub(crate) fn close(&self, end: io::Result<()>) {

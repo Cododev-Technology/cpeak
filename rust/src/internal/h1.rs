@@ -644,7 +644,16 @@ impl<T: Read + Write + Unpin> Connection<T> {
                     self.keep_alive = false;
                 }
                 match self.poll_request(cx) {
-                    Poll::Pending => return Poll::Pending,
+                    Poll::Pending => {
+                        // A client has as long to send a body that nobody wants as it has to send
+                        // a head (and both together, when its next request comes after the body).
+                        // Not closed right away, since closing while the client still sends can
+                        // cost it the response.
+                        if self.only_discards() && worker.waiting_for_head(id, cx) {
+                            return Poll::Ready(End::Closed);
+                        }
+                        return Poll::Pending;
+                    }
                     Poll::Ready(Err(())) => return self.poll_close(cx),
                     Poll::Ready(Ok(())) => {}
                 }
@@ -721,6 +730,18 @@ impl<T: Read + Write + Unpin> Connection<T> {
                 }
             }
         }
+    }
+
+    // The response is out, and all that's left of the request is a body that nobody wants
+    fn only_discards(&self) -> bool {
+        self.handling.is_none()
+            && matches!(self.out, Out::Done)
+            && self.big.is_empty()
+            && self.written == self.write.len()
+            && self
+                .in_body
+                .as_ref()
+                .is_some_and(|in_body| in_body.channel.is_unwanted())
     }
 
     fn release_read_buffer(&mut self) {
@@ -885,6 +906,8 @@ impl<T: Read + Write + Unpin> Connection<T> {
             head.url,
             head.accept_encoding,
             remote_address,
+            // poll_body_in does it
+            false,
         );
         self.handling = Some(Handling(Some(handlers), self.slot.clone()));
         self.out = Out::WaitingHead;

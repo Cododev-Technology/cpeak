@@ -1375,7 +1375,15 @@ fn start_request(
     // Including hyper's upgrade handle, for WebSockets
     *http.extensions_mut() = parts.extensions;
 
-    handle_request(worker, slot, http, url, accept_encoding, remote_address)
+    handle_request(
+        worker,
+        slot,
+        http,
+        url,
+        accept_encoding,
+        remote_address,
+        true,
+    )
 }
 
 // The handlers of a request, from its parts. The URL is the path and the query string, as the
@@ -1387,6 +1395,7 @@ pub(crate) fn handle_request(
     url: String,
     accept_encoding: String,
     remote_address: SocketAddr,
+    discard_unread_body: bool,
 ) -> Pin<Box<dyn Future<Output = ()>>> {
     slot.reset();
     let mut req = CpeakRequest::new(http, url, remote_address);
@@ -1405,8 +1414,10 @@ pub(crate) fn handle_request(
         // Like Node.js does once the response is finished, read and throw away whatever is left
         // of the request body (if your handlers didn't read it), so the connection can be reused
         // for the next request. We only do it up to a limit, and close the connection after that.
+        // This is for hyper's connections: ours does it once the body is dropped, and can tell
+        // that way that nobody wants it.
         let mut discarded = 0;
-        while discarded <= MAX_DISCARDED_BODY {
+        while discard_unread_body && discarded <= MAX_DISCARDED_BODY {
             match req.chunk().await {
                 Ok(Some(chunk)) => discarded += chunk.len(),
                 _ => break,
