@@ -67,10 +67,17 @@ fn read_https_options(
 
     let mut provider = rustls::crypto::ring::default_provider();
     if prefer_aes_128 {
-        // AES-128-GCM first (the order of the others stays)
-        provider
-            .cipher_suites
-            .sort_by_key(|suite| suite.suite() != rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);
+        // AES-128-GCM first, for TLS 1.3 and for TLS 1.2 with either kind of certificate (the order
+        // of the others stays)
+        use rustls::CipherSuite;
+        provider.cipher_suites.sort_by_key(|suite| {
+            !matches!(
+                suite.suite(),
+                CipherSuite::TLS13_AES_128_GCM_SHA256
+                    | CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+                    | CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+            )
+        });
     }
     let provider = Arc::new(provider);
     let mut config = ServerConfig::builder_with_provider(provider)

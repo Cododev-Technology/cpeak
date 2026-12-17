@@ -9,6 +9,7 @@ use std::time::Duration;
 use common::{parse_response, TestResponse};
 use cpeak::{json, Cpeak, CpeakOptions, HttpsOptions};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::ring::cipher_suite as suites;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -440,15 +441,18 @@ fn should_not_show_the_key_when_the_options_are_printed() {
     assert!(printed.contains("CERTIFICATE"));
 }
 
-// The cipher of a connection to the server on `port`, from a client that asks for AES-256-GCM
-// first (like OpenSSL does) and also offers AES-128-GCM
-fn cipher_with_aes_256_first(port: u16) -> rustls::CipherSuite {
-    use rustls::crypto::ring::cipher_suite::{TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384};
+// The cipher of a connection to the server on `port`, from a client that offers these, the one
+// it prefers first
+fn cipher(port: u16, offered: &[rustls::SupportedCipherSuite]) -> rustls::CipherSuite {
     let mut provider = rustls::crypto::ring::default_provider();
-    provider.cipher_suites = vec![TLS13_AES_256_GCM_SHA384, TLS13_AES_128_GCM_SHA256];
+    provider.cipher_suites = offered.to_vec();
     let provider = Arc::new(provider);
+    let version = match offered[0].tls13() {
+        Some(_) => &rustls::version::TLS13,
+        None => &rustls::version::TLS12,
+    };
     let config = ClientConfig::builder_with_provider(provider.clone())
-        .with_protocol_versions(&[&rustls::version::TLS13])
+        .with_protocol_versions(&[version])
         .unwrap()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(TrustsAnything(provider)))
@@ -462,16 +466,28 @@ fn cipher_with_aes_256_first(port: u16) -> rustls::CipherSuite {
     connection.conn.negotiated_cipher_suite().unwrap().suite()
 }
 
+// What the clients offer, AES-256-GCM first (like OpenSSL does). The TLS 1.2 ones are for an RSA
+// certificate and for an ECDSA one.
+const OFFERED_1_3: [rustls::SupportedCipherSuite; 2] = [
+    suites::TLS13_AES_256_GCM_SHA384,
+    suites::TLS13_AES_128_GCM_SHA256,
+];
+const OFFERED_1_2: [rustls::SupportedCipherSuite; 4] = [
+    suites::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+    suites::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+    suites::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+    suites::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+];
+
 // By default the client's choice of cipher wins, like in Node.js
 #[test]
 fn should_use_the_cipher_the_client_prefers() {
-    assert_eq!(
-        cipher_with_aes_256_first(port()),
-        rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
-    );
+    let name = |offered| format!("{:?}", cipher(port(), offered));
+    assert!(name(&OFFERED_1_3).contains("AES_256_GCM"));
+    assert!(name(&OFFERED_1_2).contains("AES_256_GCM"));
 }
 
-// With https_prefer_aes_128, AES-128-GCM wins whenever the client offers it
+// With https_prefer_aes_128, AES-128-GCM wins whenever the client offers it, over TLS 1.3 and 1.2
 #[test]
 fn should_prefer_aes_128_when_asked_to() {
     let port = common::serve(|| {
@@ -486,8 +502,8 @@ fn should_prefer_aes_128_when_asked_to() {
         app.route("get", "/", async |_req, res| res.end("ok"));
         app
     });
-    assert_eq!(
-        cipher_with_aes_256_first(port),
-        rustls::CipherSuite::TLS13_AES_128_GCM_SHA256
-    );
+    for offered in [&OFFERED_1_3[..], &OFFERED_1_2[..]] {
+        let name = format!("{:?}", cipher(port, offered));
+        assert!(name.contains("AES_128_GCM"), "{name}");
+    }
 }
