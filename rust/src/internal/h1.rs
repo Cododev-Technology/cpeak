@@ -177,9 +177,17 @@ fn parse_head(buffer: &[u8]) -> Parsed {
     let Ok(method) = Method::from_bytes(method.as_bytes()) else {
         return Parsed::Invalid(400);
     };
-    // Anything but a path (an absolute URL, a CONNECT's authority, *) has to be a valid URI
-    if !path.starts_with('/') && http::Uri::try_from(path).is_err() {
-        return Parsed::Invalid(400);
+    // The URL has to be one that http::Uri takes. The router gets it as it is here, and a tower
+    // layer as a Uri: with one that Uri refuses, a layer that guards a path would look at another
+    // path than the one that's routed. Parsing it makes a copy, so a path with nothing but bytes
+    // that are always fine (the usual case) isn't parsed.
+    let mut path = path;
+    if !path.starts_with('/') || !path.bytes().all(is_plain_in_url) {
+        if http::Uri::try_from(path).is_err() {
+            return Parsed::Invalid(400);
+        }
+        // A fragment isn't for the server, and Uri leaves it out too
+        path = path.split('#').next().unwrap_or(path);
     }
     let version = if version == 0 {
         Version::HTTP_10
@@ -292,6 +300,12 @@ fn parse_head(buffer: &[u8]) -> Parsed {
         upgrade: upgrade_asked && has_upgrade,
         size,
     })
+}
+
+// The bytes that http::Uri takes anywhere in a path and a query string. It takes a few more, which
+// depend on where they are, so a URL with any other byte is for Uri to decide on.
+fn is_plain_in_url(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"/?&=-_.~%+,:;@!$'()*".contains(&byte)
 }
 
 fn parse_length(bytes: &[u8]) -> Option<u64> {

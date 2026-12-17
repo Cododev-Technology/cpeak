@@ -8,6 +8,9 @@
 // - a request whose body length can't be told for sure is refused: unclear_length
 // - a head that's too big is refused with a 431: too_big_head
 // - a broken request line is refused with a 400: broken_request_line
+// - a URL that http::Uri doesn't take is refused with a 400, and the ones it takes aren't:
+//   broken_url, unusual_urls
+// - what comes after a # in the URL is dropped: url_with_a_fragment
 // - Connection: close and HTTP/1.0 close the connection after the response, and HTTP/1.0 with
 //   keep-alive keeps it: closing_and_keeping
 // - a HEAD gets the length of the body, without the body: head_request
@@ -284,6 +287,53 @@ fn broken_request_line() {
     stream.write_all(b"GET /hello HTTP/9\r\n\r\n").unwrap();
     let response = read_all(&mut stream);
     assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+}
+
+#[test]
+fn broken_url() {
+    for url in ["/hello?\"", "/hello?<", "/hello?a=1>", "/hel<lo", "/hel`lo"] {
+        let mut stream = connect();
+        stream
+            .write_all(format!("GET {url} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+            .unwrap();
+        let response = read_all(&mut stream);
+        assert!(response.starts_with("HTTP/1.1 400"), "{url}: {response}");
+    }
+}
+
+#[test]
+fn unusual_urls() {
+    let mut stream = connect();
+    for url in [
+        "/hello?",
+        "/hello?a=1&b=%20+c;d,e:f@g!h$i'(j)*k~l/m?n",
+        "/hello?{a}|b\\c^d`[e]",
+        "/hello?\u{e9}",
+    ] {
+        stream
+            .write_all(format!("GET {url} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+            .unwrap();
+        let (head, body) = read_response(&mut stream);
+        assert_eq!(status_of(&head), "HTTP/1.1 200 OK", "{url}");
+        assert_eq!(body, "hello", "{url}");
+    }
+}
+
+#[test]
+fn url_with_a_fragment() {
+    let mut stream = connect();
+    for (url, text) in [
+        ("/sum?a=1&b=2#&b=3", "3"),
+        ("/sum?a=1&b=2#", "3"),
+        ("/hello#?a=1", "hello"),
+    ] {
+        stream
+            .write_all(format!("GET {url} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+            .unwrap();
+        let (head, body) = read_response(&mut stream);
+        assert_eq!(status_of(&head), "HTTP/1.1 200 OK", "{url}");
+        assert_eq!(body, text, "{url}");
+    }
 }
 
 #[test]
