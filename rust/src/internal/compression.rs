@@ -471,6 +471,13 @@ fn deflate_in_one_go(buffer: &[u8], level: Option<u32>, gzip: bool) -> io::Resul
     })
 }
 
+// ISA-L counts the bytes of its buffers in 32 bits. A bigger size would wrap around, and the body
+// would be cut short without an error.
+#[cfg(feature = "isal")]
+fn fits_isal(size: usize) -> bool {
+    u32::try_from(size).is_ok()
+}
+
 // gzip at level 1 or 2 with ISA-L's levels 1 and 2 (the `isal` feature). None if it fails, and
 // libdeflate does it. ISA-L's level 2 takes as long as its level 1 on a body of a few KB, and
 // makes it about 1.5% smaller (for a JSON response of 4 to 8KB).
@@ -503,7 +510,11 @@ fn igzip(buffer: &[u8], level: u32) -> Option<Vec<u8>> {
     } as usize;
 
     // Room for a body that doesn't compress (stored blocks), and for the gzip header and trailer
-    let mut compressed = vec![0u8; buffer.len() + buffer.len() / 8 + 1024];
+    let room = buffer.len() + buffer.len() / 8 + 1024;
+    if !fits_isal(room) {
+        return None;
+    }
+    let mut compressed = vec![0u8; room];
     let written = IGZIP.try_with(|igzip| {
         let mut igzip = igzip.try_borrow_mut().ok()?;
         let Igzip {
