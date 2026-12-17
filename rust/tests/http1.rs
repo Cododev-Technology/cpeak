@@ -16,6 +16,12 @@
 // - a HEAD gets the length of the body, without the body: head_request
 // - 204 and 304 go out without a body: no_body_statuses
 // - Expect: 100-continue gets a 100 Continue before the body is sent: expect_continue
+// - a client that waits for a 100 Continue and gets its response instead isn't told to continue
+//   after it, and the connection closes, so its next request isn't taken for the body:
+//   expect_continue_with_an_unread_body
+// - the same when the response has only started, and the handler then reads the body: it gets an
+//   error, instead of waiting for a client that waits for it:
+//   expect_continue_after_the_response_started
 // - a body the handler doesn't read doesn't get in the way of the next request:
 //   unread_body_then_next_request
 // - a body too big to throw away closes the connection after the response: huge_unread_body
@@ -85,6 +91,15 @@ fn app() -> Cpeak {
         let _ = res.write("two").await;
         STOPPED_READING.store(req.chunk().await.is_err(), Ordering::SeqCst);
         Ok(())
+    });
+
+    // Reads the body once its response has started
+    server.route("post", "/start-then-read", async |req, res| {
+        res.write("started,").await?;
+        res.end(match req.chunk().await {
+            Ok(_) => "read",
+            Err(_) => "refused",
+        })
     });
 
     // Doesn't read the body
@@ -188,6 +203,16 @@ fn connect() -> TcpStream {
 fn read_all(stream: &mut TcpStream) -> String {
     let mut raw = Vec::new();
     let _ = stream.read_to_end(&mut raw);
+    String::from_utf8_lossy(&raw).into_owned()
+}
+
+// The same, for a connection that has to close: staying open is an error, not just the end of
+// what there was to read
+fn read_until_closed(stream: &mut TcpStream) -> String {
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .expect("the connection didn't close");
     String::from_utf8_lossy(&raw).into_owned()
 }
 
@@ -526,6 +551,38 @@ fn expect_continue() {
     assert_eq!(&continue_line, b"HTTP/1.1 100 Continue\r\n\r\n");
     stream.write_all(b"hello").unwrap();
     assert_eq!(read_response(&mut stream).1, "hello");
+}
+
+#[test]
+fn expect_continue_with_an_unread_body() {
+    let mut stream = connect();
+    stream
+        .write_all(
+            b"POST /ignore HTTP/1.1\r\nHost: x\r\nContent-Length: 60\r\n\
+              Expect: 100-continue\r\n\r\n",
+        )
+        .unwrap();
+    let response = read_until_closed(&mut stream);
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    assert!(response.contains("\r\nconnection: close\r\n"), "{response}");
+    assert!(response.ends_with("\r\n\r\nignored"), "{response}");
+}
+
+#[test]
+fn expect_continue_after_the_response_started() {
+    let mut stream = connect();
+    stream
+        .write_all(
+            b"POST /start-then-read HTTP/1.1\r\nHost: x\r\nContent-Length: 60\r\n\
+              Expect: 100-continue\r\n\r\n",
+        )
+        .unwrap();
+    let response = read_until_closed(&mut stream);
+    assert!(response.contains("\r\nconnection: close\r\n"), "{response}");
+    assert!(
+        response.ends_with("\r\n\r\n8\r\nstarted,\r\n7\r\nrefused\r\n0\r\n\r\n"),
+        "{response}"
+    );
 }
 
 #[test]
