@@ -598,6 +598,13 @@ impl Drop for InBody {
     }
 }
 
+impl InBody {
+    // The client waits for a 100 Continue, which it didn't get, before it sends the body
+    fn is_on_hold(&self) -> bool {
+        self.expect_continue && !self.sent_continue && !self.decoder.is_done()
+    }
+}
+
 // How the body of a response goes out
 enum Framing {
     // All of it is in the write buffer already, or there's none
@@ -1170,6 +1177,11 @@ impl<T: Read + Write + Unpin> Connection<T> {
         // up to a limit (see poll_body_in). A Connection: close here saves the client from
         // sending the rest, when the limit is already passed.
         if let Some(in_body) = &self.in_body {
+            // A client that waits for a 100 Continue gets this response instead, and may never
+            // send the body (see poll_body_in)
+            if in_body.is_on_hold() {
+                self.keep_alive = false;
+            }
             if let Decoder::Length(left) = in_body.decoder {
                 if left > MAX_DISCARDED_BODY {
                     self.keep_alive = false;
@@ -1349,6 +1361,17 @@ impl<T: Read + Write + Unpin> Connection<T> {
         let Some(in_body) = &mut self.in_body else {
             return Poll::Ready(Ok(false));
         };
+        // The client asked whether to send the body, and got (the start of) the response instead
+        // of a 100 Continue. It may never send the body now, and what it does send can be the
+        // body or another request, with no telling which. So nothing more is read, and the
+        // connection closes after the response.
+        if !matches!(self.out, Out::WaitingHead) && in_body.is_on_hold() {
+            let error = io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the response started before the client was asked for the body",
+            );
+            return Poll::Ready(Ok(self.end_body(Err(error), false, cx)));
+        }
         let discarding = match in_body.channel.wants_chunk(cx.waker()) {
             None => true,
             Some(true) => false,
@@ -1410,7 +1433,7 @@ impl<T: Read + Write + Unpin> Connection<T> {
             }
 
             // The client waits for a 100 Continue before it sends the body
-            if in_body.expect_continue && !in_body.sent_continue && !discarding {
+            if in_body.is_on_hold() && !discarding {
                 in_body.sent_continue = true;
                 self.write_buffer()
                     .extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
