@@ -19,6 +19,8 @@
 // - a handler that reads the body after its client left gets an error, and isn't left waiting:
 //   body_of_a_client_that_left
 // - a streamed response goes out in valid chunks: streamed_response
+// - the trailers of a response go out when the client takes trailers and the response announced
+//   them, and only then: response_trailers
 // - the responses carry a Date header: date_header
 // - a big body (sent as it is, not copied into the write buffer) comes out whole and in order,
 //   streamed or not, and the next response comes after it: big_bodies
@@ -33,6 +35,7 @@ use std::time::{Duration, Instant};
 
 use common::serve;
 use cpeak::{cpeak, Cpeak};
+use http_body_util::BodyExt;
 
 // A handler got an error instead of the body, when its client was gone
 static STOPPED_READING: AtomicBool = AtomicBool::new(false);
@@ -103,6 +106,21 @@ fn app() -> Cpeak {
         res.write("one,").await?;
         res.write("two,").await?;
         res.end("three")
+    });
+
+    // A body with trailers: two announced ones (one of them can't be a trailer), and one that isn't
+    server.route("get", "/trailers", async |_req, res| {
+        let mut trailers = cpeak::http::HeaderMap::new();
+        trailers.insert("x-checksum", "abc".parse().unwrap());
+        trailers.insert("content-type", "text/plain".parse().unwrap());
+        trailers.insert("x-surprise", "boo".parse().unwrap());
+        let body = http_body_util::Full::new(bytes::Bytes::from("hello"))
+            .with_trailers(async move { Some(Ok(trailers)) });
+        let response = cpeak::http::Response::builder()
+            .header("trailer", "X-Checksum, Content-Type")
+            .body(body)
+            .unwrap();
+        res.send_response(response)
     });
 
     server
@@ -406,6 +424,32 @@ fn streamed_response() {
         "{head}"
     );
     assert_eq!(body, "4\r\none,\r\n4\r\ntwo,\r\n5\r\nthree\r\n0\r\n\r\n");
+}
+
+#[test]
+fn response_trailers() {
+    for (te, end) in [
+        (
+            "TE: trailers\r\n",
+            "5\r\nhello\r\n0\r\nx-checksum: abc\r\n\r\n",
+        ),
+        (
+            "TE: gzip, Trailers\r\n",
+            "5\r\nhello\r\n0\r\nx-checksum: abc\r\n\r\n",
+        ),
+        ("", "5\r\nhello\r\n0\r\n\r\n"),
+    ] {
+        let mut stream = connect();
+        stream
+            .write_all(
+                format!("GET /trailers HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{te}\r\n")
+                    .as_bytes(),
+            )
+            .unwrap();
+        let response = read_all(&mut stream);
+        let (_, body) = response.split_once("\r\n\r\n").unwrap();
+        assert_eq!(body, end, "{te}");
+    }
 }
 
 #[test]

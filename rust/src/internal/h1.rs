@@ -136,6 +136,8 @@ struct Head {
     body: BodyLength,
     keep_alive: bool,
     expect_continue: bool,
+    // The client takes trailers (TE: trailers)
+    takes_trailers: bool,
     upgrade: bool,
     // How many bytes the head took
     size: usize,
@@ -201,6 +203,7 @@ fn parse_head(buffer: &[u8]) -> Parsed {
     let mut upgrade_asked = false;
     let mut has_upgrade = false;
     let mut expect_continue = false;
+    let mut takes_trailers = false;
 
     for raw in request.headers.iter() {
         let Ok(name) = HeaderName::from_bytes(raw.name.as_bytes()) else {
@@ -242,6 +245,8 @@ fn parse_head(buffer: &[u8]) -> Parsed {
             has_upgrade = true;
         } else if name == header::EXPECT {
             expect_continue = trim(bytes).eq_ignore_ascii_case(b"100-continue");
+        } else if name == header::TE {
+            takes_trailers |= has_token(bytes, b"trailers");
         } else if name == header::ACCEPT_ENCODING && accept_encoding.is_empty() {
             accept_encoding = String::from_utf8_lossy(bytes).into_owned();
         }
@@ -283,6 +288,7 @@ fn parse_head(buffer: &[u8]) -> Parsed {
         body,
         keep_alive,
         expect_continue: expect_continue && version == Version::HTTP_11,
+        takes_trailers,
         upgrade: upgrade_asked && has_upgrade,
         size,
     })
@@ -520,7 +526,9 @@ enum Framing {
     // All of it is in the write buffer already, or there's none
     Done,
     Length(u64),
-    Chunked,
+    // With the trailers that can go out at the end: those the response announced (its Trailer
+    // header), when the client takes trailers
+    Chunked(Vec<HeaderName>),
     // HTTP/1.0 without a length: the end of the connection is the end of the body
     UntilClose,
 }
@@ -557,6 +565,7 @@ struct Connection<T> {
     out: Out,
     in_body: Option<InBody>,
     is_head: bool,
+    takes_trailers: bool,
     version: Version,
     slot: Rc<ResponseSlot>,
 }
@@ -589,6 +598,7 @@ where
         out: Out::Done,
         in_body: None,
         is_head: false,
+        takes_trailers: false,
         version: Version::HTTP_11,
         slot: Rc::new(ResponseSlot::new()),
     };
@@ -860,6 +870,7 @@ impl<T: Read + Write + Unpin> Connection<T> {
         self.read_at += head.size;
         self.keep_alive = head.keep_alive;
         self.is_head = head.method == Method::HEAD;
+        self.takes_trailers = head.takes_trailers;
         self.version = head.version;
 
         // The body. When all of it came in with the head (the usual case for a small one),
@@ -1038,7 +1049,11 @@ impl<T: Read + Write + Unpin> Connection<T> {
                 header::TRANSFER_ENCODING,
                 HeaderValue::from_static("chunked"),
             );
-            Framing::Chunked
+            Framing::Chunked(if self.takes_trailers {
+                announced_trailers(&headers)
+            } else {
+                Vec::new()
+            })
         } else {
             headers.remove(header::TRANSFER_ENCODING);
             self.keep_alive = false;
@@ -1117,13 +1132,21 @@ impl<T: Read + Write + Unpin> Connection<T> {
             let Out::Body(body, framing) = &mut self.out else {
                 return Poll::Ready(Ok(()));
             };
+            let mut trailers = None;
             let frame = match body {
                 ResponseBody::Stream(stream) => stream
                     .poll_next(cx)
                     .map(|chunk| chunk.map(|chunk| chunk.map(Some))),
-                ResponseBody::Http(body) => body
-                    .poll_frame(cx)
-                    .map(|frame| frame.map(|frame| frame.map(|frame| frame.into_data().ok()))),
+                ResponseBody::Http(body) => body.poll_frame(cx).map(|frame| {
+                    frame.map(|frame| {
+                        frame.map(|frame| {
+                            frame
+                                .into_data()
+                                .map_err(|frame| trailers = frame.into_trailers().ok())
+                                .ok()
+                        })
+                    })
+                }),
                 ResponseBody::Full(body) => Poll::Ready(body.take().map(|body| Ok(Some(body)))),
             };
             match frame {
@@ -1135,13 +1158,22 @@ impl<T: Read + Write + Unpin> Connection<T> {
                     };
                 }
                 Poll::Ready(Some(Err(_))) => return Poll::Ready(Err(())),
-                Poll::Ready(Some(Ok(None))) => {}
+                // Not data, so the trailers, which are the end of the body. There's only a place
+                // for them in a chunked one.
+                Poll::Ready(Some(Ok(None))) => {
+                    if let (Framing::Chunked(announced), Some(trailers)) = (framing, trailers) {
+                        let announced = std::mem::take(announced);
+                        write_trailers(self.write_buffer(), &announced, &trailers);
+                        self.out = Out::Done;
+                        return Poll::Ready(Ok(()));
+                    }
+                }
                 Poll::Ready(Some(Ok(Some(chunk)))) => {
                     if chunk.is_empty() {
                         continue;
                     }
                     let mut overflow = false;
-                    let chunked = matches!(framing, Framing::Chunked);
+                    let chunked = matches!(framing, Framing::Chunked(_));
                     let chunk = match framing {
                         Framing::Length(left) => {
                             // Never more than the Content-Length said
@@ -1179,7 +1211,7 @@ impl<T: Read + Write + Unpin> Connection<T> {
                 }
                 Poll::Ready(None) => {
                     match framing {
-                        Framing::Chunked => self.write_buffer().extend_from_slice(b"0\r\n\r\n"),
+                        Framing::Chunked(_) => self.write_buffer().extend_from_slice(b"0\r\n\r\n"),
                         // The body was shorter than its Content-Length: the client can only
                         // tell by the connection closing
                         Framing::Length(left) if *left > 0 => self.keep_alive = false,
@@ -1304,6 +1336,45 @@ fn has_token(value: &[u8], token: &[u8]) -> bool {
     value
         .split(|&byte| byte == b',')
         .any(|part| trim(part).eq_ignore_ascii_case(token))
+}
+
+// The names in the Trailer header of a response
+fn announced_trailers(headers: &HeaderMap) -> Vec<HeaderName> {
+    headers
+        .get_all(header::TRAILER)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|&byte| byte == b','))
+        .filter_map(|name| HeaderName::from_bytes(trim(name)).ok())
+        .collect()
+}
+
+// The end of a chunked body, with the trailers that were announced. Like hyper, we leave out the
+// ones that would change what the response means once it's already been handled.
+fn write_trailers(out: &mut Vec<u8>, announced: &[HeaderName], trailers: &HeaderMap) {
+    const NEVER: [HeaderName; 12] = [
+        header::AUTHORIZATION,
+        header::CACHE_CONTROL,
+        header::CONTENT_ENCODING,
+        header::CONTENT_LENGTH,
+        header::CONTENT_RANGE,
+        header::CONTENT_TYPE,
+        header::HOST,
+        header::MAX_FORWARDS,
+        header::SET_COOKIE,
+        header::TE,
+        header::TRAILER,
+        header::TRANSFER_ENCODING,
+    ];
+    out.extend_from_slice(b"0\r\n");
+    for (name, value) in trailers {
+        if announced.contains(name) && !NEVER.contains(name) {
+            out.extend_from_slice(name.as_str().as_bytes());
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(value.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+    }
+    out.extend_from_slice(b"\r\n");
 }
 
 fn write_status_line(out: &mut Vec<u8>, status: StatusCode) {
