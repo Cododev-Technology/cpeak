@@ -986,13 +986,6 @@ impl<T: Read + Write + Unpin> Connection<T> {
             .and_then(|value| parse_length(value.as_bytes()))
         {
             headers.remove(header::TRANSFER_ENCODING);
-            if let ResponseBody::Http(body) = &body {
-                if let Some(exact) = body.size_hint().exact() {
-                    if exact != length {
-                        headers.insert(header::CONTENT_LENGTH, HeaderValue::from(exact));
-                    }
-                }
-            }
             Framing::Length(length)
         } else if let Some(length) = match &body {
             ResponseBody::Http(body) => body.size_hint().exact(),
