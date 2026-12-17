@@ -654,3 +654,34 @@ impl ChunkSource for ReaderSource {
         })
     }
 }
+
+// Tested here and not through a server: libdeflate takes over when ISA-L fails, so a response
+// looks the same when ISA-L never works
+#[cfg(all(test, feature = "isal"))]
+mod tests {
+    use std::io::Read;
+
+    use super::{fits_isal, igzip};
+
+    #[test]
+    fn isal_compresses_the_body_itself() {
+        let text = r#"{"id":17,"name":"Alpha Widget","total":14760},"#;
+        for level in [1, 2] {
+            for size in [0, 1, 1100, 9000, 65_000] {
+                let body: Vec<u8> = text.bytes().cycle().take(size).collect();
+                let compressed = igzip(&body, level).expect("ISA-L didn't compress it");
+                let mut decoded = Vec::new();
+                flate2::read::GzDecoder::new(&compressed[..])
+                    .read_to_end(&mut decoded)
+                    .unwrap();
+                assert!(decoded == body, "{size} bytes at level {level}");
+            }
+        }
+    }
+
+    #[test]
+    fn bodies_that_isal_cannot_count_are_left_to_libdeflate() {
+        assert!(fits_isal(u32::MAX as usize));
+        assert!(!fits_isal(u32::MAX as usize + 1));
+    }
+}
