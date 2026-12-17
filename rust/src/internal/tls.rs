@@ -81,6 +81,10 @@ const BUFFER_SIZE: usize = 16 * 1024 + 2048;
 const MAX_SPARE_BUFFERS: usize = 32;
 const MAX_SPARE_BUFFER_SIZE: usize = 128 * 1024;
 
+// How much one write encrypts: 4 full records. What is left of a bigger piece comes with the next
+// writes.
+const MAX_ENCRYPTED_AT_ONCE: usize = 64 * 1024;
+
 // Handshake messages can be bigger than a record, but not bigger than this
 const MAX_INCOMING: usize = 64 * 1024 + BUFFER_SIZE;
 
@@ -383,6 +387,9 @@ impl<T: hyper::rt::Read + hyper::rt::Write + Unpin> hyper::rt::Write for TlsSock
         if this.outgoing.data().len() >= MAX_SPARE_BUFFER_SIZE {
             ready!(this.poll_send(cx))?;
         }
+        // A part of it at a time. All of a big body at once would be in memory a second time,
+        // encrypted, for as long as the client takes to download it.
+        let buf = &buf[..buf.len().min(MAX_ENCRYPTED_AT_ONCE)];
         match this.process(Some(buf))? {
             (Needs::Nothing, written) if written > 0 => Poll::Ready(Ok(written)),
             // The handshake isn't done, which can't be once the client sent a request
