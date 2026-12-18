@@ -5,7 +5,7 @@ pub mod utils;
 // The `mimalloc` feature (see Cargo.toml): a faster memory allocator for the whole program
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: internal::allocator::Mimalloc = internal::allocator::Mimalloc;
 
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
@@ -296,6 +296,11 @@ impl CpeakRequest {
     pub(crate) fn put_http(&mut self, http: http::Request<RequestBody>) {
         self.http = http;
         self.url_in_uri = true;
+    }
+
+    // The URL's string, for the worker to use again once the request is done (see string_maps)
+    pub(crate) fn take_url(&mut self) -> String {
+        std::mem::take(&mut self.url)
     }
 
     // Moves the whole request out, for the rest of the request under a tower Layer. What stays

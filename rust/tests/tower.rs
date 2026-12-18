@@ -124,6 +124,57 @@ where
     }
 }
 
+// Answers 403 to everything under /admin, by the path that a layer sees
+#[derive(Clone)]
+struct GuardAdmin;
+
+impl<S> Layer<S> for GuardAdmin {
+    type Service = GuardAdminService<S>;
+    fn layer(&self, inner: S) -> Self::Service {
+        GuardAdminService(inner)
+    }
+}
+
+#[derive(Clone)]
+struct GuardAdminService<S>(S);
+
+impl<S, B, R> Service<http::Request<B>> for GuardAdminService<S>
+where
+    S: Service<http::Request<B>, Response = http::Response<R>>,
+    S::Future: Send + 'static,
+    R: Default,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Self::Response, S::Error>> + Send>,
+    >;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
+        self.0.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: http::Request<B>) -> Self::Future {
+        if request.uri().path().starts_with("/admin") {
+            return Box::pin(async {
+                let response = http::Response::builder().status(403);
+                Ok(response.body(R::default()).unwrap())
+            });
+        }
+        Box::pin(self.0.call(request))
+    }
+}
+
+fn guarded() -> Cpeak {
+    let mut server = cpeak();
+    server.before_each(cpeak::layer(GuardAdmin));
+    server.route("get", "/admin", async |_req, res| res.end("secret"));
+    server.route("get", "/:section/admin", async |_req, res| {
+        res.end("a section")
+    });
+    server
+}
+
 fn wait(ms: u64) -> impl std::future::Future<Output = ()> {
     cpeak::sleep(Duration::from_millis(ms))
 }
@@ -477,4 +528,25 @@ fn should_work_with_a_layer_that_spawns_a_task() {
     let response = request(port(), "GET", "/buffered").send();
     assert_eq!(response.status, 200);
     assert_eq!(response.text(), "buffered");
+}
+
+// A layer gets the URL as a Uri, and the router as it came. When Uri didn't take it, the layer saw
+// "/" and the router the real path.
+#[test]
+fn should_route_by_the_path_that_a_layer_sees() {
+    let port = serve(guarded);
+    for (path, status) in [
+        ("/admin", 403),
+        ("/admin?a=1", 403),
+        ("/admin#a", 403),
+        ("/admin?\"", 400),
+        ("/admin?<", 400),
+        ("/admin?a=1&b=>", 400),
+        // Nothing is left but the "/", which has no route
+        ("/#/admin", 404),
+        ("/blog/admin", 200),
+    ] {
+        let response = request(port, "GET", path).send();
+        assert_eq!(response.status, status, "{path}: {}", response.text());
+    }
 }
