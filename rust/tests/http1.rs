@@ -9,8 +9,13 @@
 //   chunk, of more), each get theirs and leave the next request as it is: chunked_bodies_in_one_go
 // - a broken chunked body that came in whole is still refused: broken_chunked_body
 // - a request whose body length can't be told for sure is refused: unclear_length
+// - a chunked body with broken trailers is refused, and what comes after it isn't taken for more
+//   of them: broken_trailers
 // - a head that's too big is refused with a 431: too_big_head
 // - a broken request line is refused with a 400: broken_request_line
+// - a URL that http::Uri doesn't take is refused with a 400, and the ones it takes aren't:
+//   broken_url, unusual_urls
+// - what comes after a # in the URL is dropped: url_with_a_fragment
 // - Connection: close and HTTP/1.0 close the connection after the response, and HTTP/1.0 with
 //   keep-alive keeps it: closing_and_keeping
 // - a HEAD gets the length of the body, without the body: head_request
@@ -76,6 +81,21 @@ fn app() -> Cpeak {
             body.extend_from_slice(&chunk);
         }
         res.end(body)
+    });
+
+    server.route("post", "/request-trailers", async |req, res| {
+        let body = req.as_http_mut().body_mut().collect().await.unwrap();
+        let checksum = body.trailers().unwrap()["x-checksum"].to_str().unwrap();
+        res.end(checksum.to_owned())
+    });
+    server.route("get", "/exact-body", async |_req, res| {
+        let response = cpeak::http::Response::builder()
+            .header("transfer-encoding", "chunked")
+            .body(http_body_util::Full::new(bytes::Bytes::from_static(
+                b"hello",
+            )))
+            .unwrap();
+        res.send_response(response)
     });
 
     // Starts its response, and asks for the body a while later
@@ -329,6 +349,52 @@ fn unclear_length() {
 }
 
 #[test]
+fn broken_trailers() {
+    for end in [
+        // Lines that end without their CR
+        &b"0\r\n\n"[..],
+        b"0\r\nX-One: 1\n\n",
+        b"0\r\nX-One: 1\n\r\n",
+        // Lines that aren't a header
+        b"0\r\n!!!\r\n\r\n",
+        b"0\r\n: 1\r\n\r\n",
+        b"0\r\nX One: 1\r\n\r\n",
+        b"0\r\n X-One: 1\r\n\r\n",
+        // A CR or a control character in a value
+        b"0\r\nX-One: 1\r2\r\n\r\n",
+        b"0\r\nX-One: \x00\r\n\r\n",
+    ] {
+        for path in ["/echo", "/ignore"] {
+            let mut request = format!(
+                "POST {path} HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n"
+            )
+            .into_bytes();
+            request.extend_from_slice(end);
+            // Read as trailers, this one would disappear, and the one after it get its response
+            request.extend_from_slice(b"GET /sum?a=1&b=2 HTTP/1.1\r\nHost: x\r\n\r\n");
+            request.extend_from_slice(b"GET /sum?a=3&b=4 HTTP/1.1\r\nHost: x\r\n\r\n");
+
+            let mut stream = connect();
+            stream.write_all(&request).unwrap();
+            let response = read_all(&mut stream);
+            let end = end.escape_ascii();
+            // The connection closes (read_all came back) after the response to the first one
+            assert_eq!(
+                response.matches("HTTP/1.1 ").count(),
+                1,
+                "{end}: {response}"
+            );
+            let status = if path == "/echo" {
+                "HTTP/1.1 400 Bad Request"
+            } else {
+                "HTTP/1.1 200 OK"
+            };
+            assert_eq!(status_of(&response), status, "{end}");
+        }
+    }
+}
+
+#[test]
 fn too_big_head() {
     let mut stream = connect();
     let mut request = b"GET /hello HTTP/1.1\r\nHost: x\r\nX-Big: ".to_vec();
@@ -345,6 +411,53 @@ fn broken_request_line() {
     stream.write_all(b"GET /hello HTTP/9\r\n\r\n").unwrap();
     let response = read_all(&mut stream);
     assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+}
+
+#[test]
+fn broken_url() {
+    for url in ["/hello?\"", "/hello?<", "/hello?a=1>", "/hel<lo", "/hel`lo"] {
+        let mut stream = connect();
+        stream
+            .write_all(format!("GET {url} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+            .unwrap();
+        let response = read_all(&mut stream);
+        assert!(response.starts_with("HTTP/1.1 400"), "{url}: {response}");
+    }
+}
+
+#[test]
+fn unusual_urls() {
+    let mut stream = connect();
+    for url in [
+        "/hello?",
+        "/hello?a=1&b=%20+c;d,e:f@g!h$i'(j)*k~l/m?n",
+        "/hello?{a}|b\\c^d`[e]",
+        "/hello?\u{e9}",
+    ] {
+        stream
+            .write_all(format!("GET {url} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+            .unwrap();
+        let (head, body) = read_response(&mut stream);
+        assert_eq!(status_of(&head), "HTTP/1.1 200 OK", "{url}");
+        assert_eq!(body, "hello", "{url}");
+    }
+}
+
+#[test]
+fn url_with_a_fragment() {
+    let mut stream = connect();
+    for (url, text) in [
+        ("/sum?a=1&b=2#&b=3", "3"),
+        ("/sum?a=1&b=2#", "3"),
+        ("/hello#?a=1", "hello"),
+    ] {
+        stream
+            .write_all(format!("GET {url} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+            .unwrap();
+        let (head, body) = read_response(&mut stream);
+        assert_eq!(status_of(&head), "HTTP/1.1 200 OK", "{url}");
+        assert_eq!(body, text, "{url}");
+    }
 }
 
 #[test]
@@ -698,4 +811,27 @@ fn big_bodies() {
         rest = &rest[size + 2..];
     }
     assert_eq!(body, big_body(120 * 1024));
+}
+
+#[test]
+fn request_trailers_are_delivered() {
+    let mut stream = connect();
+    stream.write_all(b"POST /request-trailers HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX-Checksum: xyz\r\n\r\nGET /hello HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    assert_eq!(read_response(&mut stream).1, "xyz");
+    assert_eq!(read_response(&mut stream).1, "hello");
+}
+
+#[test]
+fn conflicting_body_framing() {
+    let mut stream = connect();
+    stream
+        .write_all(b"GET /exact-body HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let raw = read_all(&mut stream);
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+    assert!(!head.to_ascii_lowercase().contains("content-length:"));
+    assert!(head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked"));
+    assert_eq!(body, "5\r\nhello\r\n0\r\n\r\n");
 }
