@@ -76,6 +76,21 @@ fn app() -> Cpeak {
         res.end(body)
     });
 
+    server.route("post", "/request-trailers", async |req, res| {
+        let body = req.as_http_mut().body_mut().collect().await.unwrap();
+        let checksum = body.trailers().unwrap()["x-checksum"].to_str().unwrap();
+        res.end(checksum.to_owned())
+    });
+    server.route("get", "/exact-body", async |_req, res| {
+        let response = cpeak::http::Response::builder()
+            .header("transfer-encoding", "chunked")
+            .body(http_body_util::Full::new(bytes::Bytes::from_static(
+                b"hello",
+            )))
+            .unwrap();
+        res.send_response(response)
+    });
+
     // Starts its response, and asks for the body a while later
     server.route("post", "/respond-then-read", async |req, res| {
         let _ = res.write("one").await;
@@ -640,4 +655,27 @@ fn big_bodies() {
         rest = &rest[size + 2..];
     }
     assert_eq!(body, big_body(120 * 1024));
+}
+
+#[test]
+fn request_trailers_are_delivered() {
+    let mut stream = connect();
+    stream.write_all(b"POST /request-trailers HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX-Checksum: xyz\r\n\r\nGET /hello HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    assert_eq!(read_response(&mut stream).1, "xyz");
+    assert_eq!(read_response(&mut stream).1, "hello");
+}
+
+#[test]
+fn conflicting_body_framing() {
+    let mut stream = connect();
+    stream
+        .write_all(b"GET /exact-body HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let raw = read_all(&mut stream);
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+    assert!(!head.to_ascii_lowercase().contains("content-length:"));
+    assert!(head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked"));
+    assert_eq!(body, "5\r\nhello\r\n0\r\n\r\n");
 }

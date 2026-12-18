@@ -25,6 +25,7 @@ use std::task::{Context, Poll};
 use bytes::Bytes;
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::{Method, Response, StatusCode, Version};
+use http_body::Frame;
 use hyper::rt::{Read, ReadBuf, Write};
 
 use crate::internal::body::{BodyChannel, RequestBody};
@@ -365,7 +366,11 @@ fn invalid(message: &'static str) -> io::Error {
 impl Chunked {
     // Takes what it can of `input`, and gives back how much it took and the data it found
     // (a range of `input`). Call again with the rest until it took everything or is done.
-    fn decode(&mut self, input: &[u8]) -> io::Result<(usize, Option<(usize, usize)>)> {
+    fn decode(
+        &mut self,
+        input: &[u8],
+        trailers: &mut Vec<u8>,
+    ) -> io::Result<(usize, Option<(usize, usize)>)> {
         let mut at = 0;
         while at < input.len() {
             let byte = input[at];
@@ -453,10 +458,13 @@ impl Chunked {
                     *self = Chunked::Size { size: 0, digits: 0 };
                     at += 1;
                 }
-                // The trailers are skipped, but each has to be a whole header line. If a line
+                // Each trailer has to be a whole header line. If a line
                 // could be anything, or end without its CR, the next request could pass for
                 // trailers, and a proxy in front of us would disagree on where this one ends.
                 Chunked::Trailer { seen } => {
+                    if byte != b'\r' || !trailers.is_empty() {
+                        trailers.push(byte);
+                    }
                     *self = match byte {
                         b'\r' => Chunked::EndLf,
                         _ if is_token(byte) => Chunked::TrailerName { seen: *seen + 1 },
@@ -465,6 +473,7 @@ impl Chunked {
                     at += 1;
                 }
                 Chunked::TrailerName { seen } => {
+                    trailers.push(byte);
                     *seen += 1;
                     if *seen > MAX_CHUNK_EXTRAS {
                         return Err(invalid("trailers are too long"));
@@ -477,6 +486,7 @@ impl Chunked {
                     at += 1;
                 }
                 Chunked::TrailerValue { seen } => {
+                    trailers.push(byte);
                     *seen += 1;
                     if *seen > MAX_CHUNK_EXTRAS {
                         return Err(invalid("trailers are too long"));
@@ -492,6 +502,7 @@ impl Chunked {
                     at += 1;
                 }
                 Chunked::TrailerLf { seen } => {
+                    trailers.push(byte);
                     if byte != b'\n' {
                         return Err(invalid("invalid trailer end"));
                     }
@@ -499,6 +510,9 @@ impl Chunked {
                     at += 1;
                 }
                 Chunked::EndLf => {
+                    if !trailers.is_empty() {
+                        trailers.push(byte);
+                    }
                     if byte != b'\n' {
                         return Err(invalid("invalid chunked body end"));
                     }
@@ -531,14 +545,18 @@ impl Decoder {
     }
 
     // Takes the next piece of the body out of `input`: how much of it was used, and the data
-    fn decode(&mut self, input: &[u8]) -> io::Result<(usize, Option<(usize, usize)>)> {
+    fn decode(
+        &mut self,
+        input: &[u8],
+        trailers: &mut Vec<u8>,
+    ) -> io::Result<(usize, Option<(usize, usize)>)> {
         match self {
             Decoder::Length(left) => {
                 let take = (*left).min(input.len() as u64) as usize;
                 *left -= take as u64;
                 Ok((take, (take > 0).then_some((0, take))))
             }
-            Decoder::Chunked(chunked) => chunked.decode(input),
+            Decoder::Chunked(chunked) => chunked.decode(input, trailers),
         }
     }
 }
@@ -547,6 +565,7 @@ impl Decoder {
 struct InBody {
     channel: Arc<BodyChannel>,
     decoder: Decoder,
+    trailers: Vec<u8>,
     // The body was dropped before its end: what's left is read and thrown away
     discarded: u64,
     sent_continue: bool,
@@ -941,6 +960,7 @@ impl<T: Read + Write + Unpin> Connection<T> {
                 self.in_body = Some(InBody {
                     channel: channel.clone(),
                     decoder,
+                    trailers: Vec::new(),
                     discarded: 0,
                     sent_continue: false,
                     expect_continue: head.expect_continue,
@@ -1090,9 +1110,11 @@ impl<T: Read + Write + Unpin> Connection<T> {
             ResponseBody::Http(body) => body.size_hint().exact(),
             _ => None,
         } {
+            headers.remove(header::TRANSFER_ENCODING);
             headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
             Framing::Length(length)
         } else if self.version == Version::HTTP_11 {
+            headers.remove(header::CONTENT_LENGTH);
             headers.insert(
                 header::TRANSFER_ENCODING,
                 HeaderValue::from_static("chunked"),
@@ -1103,6 +1125,7 @@ impl<T: Read + Write + Unpin> Connection<T> {
                 Vec::new()
             })
         } else {
+            headers.remove(header::CONTENT_LENGTH);
             headers.remove(header::TRANSFER_ENCODING);
             self.keep_alive = false;
             Framing::UntilClose
@@ -1297,7 +1320,10 @@ impl<T: Read + Write + Unpin> Connection<T> {
 
             // What's already in the read buffer
             if self.read_at < self.read.len() {
-                match in_body.decoder.decode(&self.read[self.read_at..]) {
+                match in_body
+                    .decoder
+                    .decode(&self.read[self.read_at..], &mut in_body.trailers)
+                {
                     Ok((used, data)) => {
                         let start = self.read_at;
                         self.read_at += used;
@@ -1313,8 +1339,30 @@ impl<T: Read + Write + Unpin> Connection<T> {
                             } else {
                                 let chunk =
                                     Bytes::copy_from_slice(&self.read[start + from..start + to]);
-                                in_body.channel.send(Ok(Some(chunk)), cx.waker());
+                                in_body
+                                    .channel
+                                    .send(Ok(Some(Frame::data(chunk))), cx.waker());
                                 return Poll::Ready(Ok(true));
+                            }
+                        }
+                        if in_body.decoder.is_done() && !discarding && !in_body.trailers.is_empty()
+                        {
+                            let trailers = std::mem::take(&mut in_body.trailers);
+                            match parse_trailers(&trailers) {
+                                Ok(headers) => {
+                                    in_body
+                                        .channel
+                                        .send(Ok(Some(Frame::trailers(headers))), cx.waker());
+                                    in_body.channel.close(Ok(()));
+                                    return Poll::Ready(Ok(true));
+                                }
+                                Err(error) => {
+                                    return Poll::Ready(Ok(self.end_body(
+                                        Err(error),
+                                        discarding,
+                                        cx,
+                                    )))
+                                }
                             }
                         }
                         if self.read_at == self.read.len() {
@@ -1378,6 +1426,23 @@ impl<T: Read + Write + Unpin> Connection<T> {
         }
         true
     }
+}
+
+fn parse_trailers(raw: &[u8]) -> io::Result<HeaderMap> {
+    let mut fields = [httparse::EMPTY_HEADER; MAX_HEADERS];
+    let headers = match httparse::parse_headers(raw, &mut fields) {
+        Ok(httparse::Status::Complete((_, headers))) => headers,
+        _ => return Err(invalid("invalid trailers")),
+    };
+    let mut map = HeaderMap::new();
+    for field in headers {
+        let name = HeaderName::from_bytes(field.name.as_bytes())
+            .map_err(|_| invalid("invalid trailer name"))?;
+        let value =
+            HeaderValue::from_bytes(field.value).map_err(|_| invalid("invalid trailer value"))?;
+        map.append(name, value);
+    }
+    Ok(map)
 }
 
 fn has_token(value: &[u8], token: &[u8]) -> bool {
