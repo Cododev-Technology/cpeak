@@ -1273,6 +1273,7 @@ impl<T: Read + Write + Unpin> Connection<T> {
         for (name, value) in headers.iter() {
             if (skip_length && *name == header::CONTENT_LENGTH)
                 || (skip_encoding && *name == header::TRANSFER_ENCODING)
+                || (!keep_alive && *name == header::CONNECTION)
             {
                 continue;
             }
@@ -1289,12 +1290,10 @@ impl<T: Read + Write + Unpin> Connection<T> {
         if chunked_line {
             out.extend_from_slice(b"transfer-encoding: chunked\r\n");
         }
-        if !has_connection {
-            if !keep_alive {
-                out.extend_from_slice(b"connection: close\r\n");
-            } else if version == Version::HTTP_10 {
-                out.extend_from_slice(b"connection: keep-alive\r\n");
-            }
+        if !keep_alive {
+            out.extend_from_slice(b"connection: close\r\n");
+        } else if !has_connection && version == Version::HTTP_10 {
+            out.extend_from_slice(b"connection: keep-alive\r\n");
         }
         if !has_date {
             write_date(out);

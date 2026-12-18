@@ -124,6 +124,9 @@ fn app() -> Cpeak {
 
     // Doesn't read the body
     server.route("post", "/ignore", async |_req, res| res.end("ignored"));
+    server.route("post", "/ignore-keep-alive", async |_req, res| {
+        res.set_header("Connection", "keep-alive").end("ignored")
+    });
 
     // The sum of the query's a and b, and of the number in the body
     server.route("get", "/sum", sum);
@@ -891,4 +894,13 @@ fn conflicting_body_framing() {
         .to_ascii_lowercase()
         .contains("transfer-encoding: chunked"));
     assert_eq!(body, "5\r\nhello\r\n0\r\n\r\n");
+}
+
+#[test]
+fn expect_continue_overrides_keep_alive() {
+    let mut stream = connect();
+    stream.write_all(b"POST /ignore-keep-alive HTTP/1.1\r\nHost: x\r\nContent-Length: 60\r\nExpect: 100-continue\r\n\r\n").unwrap();
+    let response = read_until_closed(&mut stream).to_ascii_lowercase();
+    assert!(response.contains("\r\nconnection: close\r\n"), "{response}");
+    assert!(!response.contains("connection: keep-alive"), "{response}");
 }
