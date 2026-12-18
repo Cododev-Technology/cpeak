@@ -125,8 +125,7 @@ impl HttpBody for RequestBody {
             Kind::Full(_) => Poll::Ready(None),
             Kind::Connection(body) => body
                 .0
-                .poll_chunk(cx)
-                .map(|chunk| chunk.map(|chunk| chunk.map(Frame::data)))
+                .poll_frame(cx)
                 .map_err(|error| BodyError(ErrorKind::Connection(ConnectionError(error)))),
             Kind::Done => Poll::Ready(None),
         }
@@ -209,7 +208,7 @@ pub(crate) struct BodyChannel {
 
 #[derive(Default)]
 struct ChannelState {
-    chunk: Option<Bytes>,
+    chunk: Option<Frame<Bytes>>,
     // Some(Ok) once the body has ended, Some(Err) when it couldn't be read
     end: Option<io::Result<()>>,
     // The body asked for a chunk, and the connection hasn't put one in yet
@@ -238,11 +237,11 @@ impl BodyChannel {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn poll_chunk(&self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Bytes>>> {
+    fn poll_frame(&self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Frame<Bytes>>>> {
         let mut state = self.lock();
         if let Some(chunk) = state.chunk.take() {
-            if let Some(remaining) = &mut state.remaining {
-                *remaining = remaining.saturating_sub(chunk.len() as u64);
+            if let (Some(remaining), Some(data)) = (&mut state.remaining, chunk.data_ref()) {
+                *remaining = remaining.saturating_sub(data.len() as u64);
             }
             return Poll::Ready(Some(Ok(chunk)));
         }
@@ -315,7 +314,7 @@ impl BodyChannel {
 
     // For the connection: the next chunk (Ok(Some)), the end of the body (Ok(None)) or an error.
     // The reader is woken up, unless it's the connection's own task, which reads it next anyway.
-    pub(crate) fn send(&self, chunk: io::Result<Option<Bytes>>, connection: &Waker) {
+    pub(crate) fn send(&self, chunk: io::Result<Option<Frame<Bytes>>>, connection: &Waker) {
         let mut state = self.lock();
         state.wanted = false;
         match chunk {
