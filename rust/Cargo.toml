@@ -49,7 +49,12 @@ hmac = "0.12"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 getrandom = "0.3"
 httpdate = "1"
+itoa = "1"
+# The float formatting serde_json uses, so res.json() writes the same floats
+zmij = "1"
 regex = "1"
+# ISA-L's gzip (igzip), for the `isal` feature
+isal-sys = { version = "0.5", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -69,6 +74,11 @@ preserve_order = ["serde_json/preserve_order"]
 # look for it there (like tower_governor's default key extractor). Off by default, since it
 # compiles a part of axum.
 axum = ["dep:axum"]
+# gzip at levels 1 and 2 with Intel's ISA-L (igzip, its levels 1 and 2) instead of libdeflate,
+# for a body in memory: for a typical JSON response, less work for about the same size (level
+# 2 takes as long as level 1). ISA-L is C and assembly, so building it takes nasm, autoconf,
+# automake and libtool.
+isal = ["dep:isal-sys"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

@@ -567,6 +567,8 @@ let mut server = Cpeak::new(CpeakOptions {
 });
 ```
 
+For gzip at level 1 or 2, turn on Cpeak's `isal` feature (`cpeak = { version = "0.6", features = ["isal"] }`) to compress with Intel's ISA-L (its levels 1 and 2) instead of libdeflate. For a JSON response of a few KB, ISA-L's level 1 is about 1.3 times as fast as libdeflate's (for a body about 1% bigger), and its level 2 takes as long as its level 1 for a body about 1.5% smaller, about twice as fast as libdeflate's level 2. It applies to the bodies Cpeak has in memory (like `res.json()`'s). ISA-L is C and assembly, so building it takes `nasm`, `autoconf`, `automake` and `libtool` (on Debian and Ubuntu: `apt-get install nasm autoconf automake libtool`).
+
 For arbitrary payloads, like a `Vec<u8>`, `String`, or `Readable` stream, use `res.compress`:
 
 ```rust
@@ -1138,7 +1140,7 @@ let user: User = cpeak::from_value(req.body.clone())?;
 
 The keys of a JSON object stay in the order they were added, like in JavaScript: `json!({ "zebra": 1, "apple": 2 })` is sent as `{"zebra":1,"apple":2}`, and `req.body` has its keys in the order the client sent them. That is Cpeak's `preserve_order` feature, which is on by default. Without it (`default-features = false`), the keys are sorted by name, and building and parsing a JSON object is a bit faster: about a fifth of a microsecond for an object of 12 keys.
 
-JSON is read and written by [sonic-rs](https://github.com/cloudwego/sonic-rs), which gives the exact same output as serde_json, just faster.
+JSON is read by [sonic-rs](https://github.com/cloudwego/sonic-rs) and written by Cpeak's own serializer. Both give the exact same result as serde_json, just faster: for a typical response, `res.json()` runs 2.5 times fewer instructions than serde_json or sonic-rs.
 
 #### render
 
