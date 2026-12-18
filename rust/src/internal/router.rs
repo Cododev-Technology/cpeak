@@ -1,5 +1,6 @@
 use crate::internal::errors::{framework_error, throw, ErrorCode};
-use crate::internal::uri::decode_uri_component;
+use crate::internal::string_maps;
+use crate::internal::uri::decode_uri_component_into;
 use crate::types::{DynHandler, DynMiddleware, StringMap};
 
 // A node in our radix tree. Each one can hold up to three kinds of children:
@@ -297,19 +298,31 @@ fn wildcard_leaf(wildcard_child: &WildcardLeaf) -> Leaf<'_> {
 
 // The captured values are decoded here, once we know the route matched
 fn zip_params(names: &[String], values: &[&str]) -> StringMap {
-    names
-        .iter()
-        .zip(values)
-        .map(|(name, value)| (name.clone(), safe_decode(value)))
-        .collect()
+    if names.is_empty() {
+        return StringMap::new();
+    }
+    // A map and strings an earlier request gave back, when there are any (see string_maps)
+    let mut params = string_maps::take(names.len());
+    for (name, value) in names.iter().zip(values) {
+        let mut own_name = string_maps::take_string();
+        own_name.push_str(name);
+        let mut decoded = string_maps::take_string();
+        safe_decode_into(value, &mut decoded);
+        if let Some(replaced) = params.insert(own_name, decoded) {
+            string_maps::give_back_string(replaced);
+        }
+    }
+    params
 }
 
 // Decode a URL segment without ever failing. Malformed percent encoding is
 // rare but it does happen in the wild. Falling back to the raw segment keeps
 // the request matchable instead of blowing up before the handler runs.
-// Example: safe_decode("a%20b%2Fc") returns "a b/c", while safe_decode("a%ZZb") returns "a%ZZb".
-fn safe_decode(segment: &str) -> String {
-    decode_uri_component(segment).unwrap_or_else(|| segment.to_string())
+// Example: "a%20b%2Fc" decodes to "a b/c", while "a%ZZb" stays "a%ZZb".
+fn safe_decode_into(segment: &str, decoded: &mut String) {
+    if !decode_uri_component_into(segment, decoded) {
+        decoded.push_str(segment);
+    }
 }
 
 // Split a URL path into segments with no leading slash. We treat "" and "/"

@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::internal::string_maps;
 use crate::types::StringMap;
 
 // JavaScript's encodeURIComponent()
@@ -53,6 +54,53 @@ pub(crate) fn decode_uri_component(value: &str) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
+// decode_uri_component(), into `decoded` (emptied first). False where JavaScript would throw a
+// URIError, and then `decoded` is empty.
+pub(crate) fn decode_uri_component_into(value: &str, decoded: &mut String) -> bool {
+    decoded.clear();
+    if !value.contains('%') {
+        decoded.push_str(value);
+        return true;
+    }
+    let bytes = value.as_bytes();
+    let mut buffer = std::mem::take(decoded).into_bytes();
+    let mut i = 0;
+    let mut valid = true;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let digits = bytes.get(i + 1).zip(bytes.get(i + 2));
+            match digits.and_then(|(&high, &low)| Some((hex_value(high)?, hex_value(low)?))) {
+                Some((high, low)) => buffer.push(high << 4 | low),
+                None => {
+                    valid = false;
+                    break;
+                }
+            }
+            i += 3;
+        } else {
+            buffer.push(bytes[i]);
+            i += 1;
+        }
+    }
+    match String::from_utf8(buffer) {
+        Ok(text) if valid => {
+            *decoded = text;
+            true
+        }
+        Ok(mut text) => {
+            text.clear();
+            *decoded = text;
+            false
+        }
+        Err(error) => {
+            let mut buffer = error.into_bytes();
+            buffer.clear();
+            *decoded = String::from_utf8(buffer).unwrap_or_default();
+            false
+        }
+    }
+}
+
 // Parse a query string (like "key1=value1&key2=value2") the same way JavaScript's
 // `Object.fromEntries(new URLSearchParams(query))` does. When a key shows up more than once,
 // the last value wins.
@@ -61,9 +109,10 @@ pub(crate) fn parse_search_params(query: &str) -> StringMap {
     if query.is_empty() {
         return StringMap::new();
     }
-    // Room for every pair up front, so the map never has to grow
+    // Room for every pair up front, so the map never has to grow. The map and its strings are
+    // ones an earlier request gave back, when there are any (see string_maps).
     let pairs = query.bytes().filter(|&byte| byte == b'&').count() + 1;
-    let mut params = StringMap::with_capacity(pairs);
+    let mut params = string_maps::take(pairs);
 
     let mut rest = query;
     loop {
@@ -76,7 +125,14 @@ pub(crate) fn parse_search_params(query: &str) -> StringMap {
                 Some(at) => (&pair[..at], &pair[at + 1..]),
                 None => (pair, ""),
             };
-            params.insert(form_decode(name), form_decode(value));
+            let mut decoded_name = string_maps::take_string();
+            form_decode_into(name, &mut decoded_name);
+            let mut decoded_value = string_maps::take_string();
+            form_decode_into(value, &mut decoded_value);
+            // The same name again: the last value wins (and the map keeps its first name)
+            if let Some(replaced) = params.insert(decoded_name, decoded_value) {
+                string_maps::give_back_string(replaced);
+            }
         }
         match next {
             Some(next) => rest = next,
@@ -89,35 +145,37 @@ pub(crate) fn parse_search_params(query: &str) -> StringMap {
 
 // Decoding for application/x-www-form-urlencoded: "+" is a space, and malformed
 // percent-encoding is left as it is instead of failing.
-fn form_decode(value: &str) -> String {
+fn form_decode_into(value: &str, decoded: &mut String) {
+    decoded.clear();
     let bytes = value.as_bytes();
     // Most names and values have nothing to decode
     if !bytes.iter().any(|&byte| byte == b'+' || byte == b'%') {
-        return value.to_owned();
+        decoded.push_str(value);
+        return;
     }
-    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut buffer = std::mem::take(decoded).into_bytes();
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'+' => decoded.push(b' '),
+            b'+' => buffer.push(b' '),
             b'%' => match (
                 bytes.get(i + 1).copied().and_then(hex_value),
                 bytes.get(i + 2).copied().and_then(hex_value),
             ) {
                 (Some(high), Some(low)) => {
-                    decoded.push(high << 4 | low);
+                    buffer.push(high << 4 | low);
                     i += 2;
                 }
-                _ => decoded.push(b'%'),
+                _ => buffer.push(b'%'),
             },
-            byte => decoded.push(byte),
+            byte => buffer.push(byte),
         }
         i += 1;
     }
-    match String::from_utf8(decoded) {
-        Ok(decoded) => decoded,
+    *decoded = match String::from_utf8(buffer) {
+        Ok(text) => text,
         Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
-    }
+    };
 }
 
 fn hex_value(byte: u8) -> Option<u8> {
