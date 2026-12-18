@@ -255,6 +255,7 @@ dependencies = [
  "httpdate",
  "hyper",
  "hyper-util",
+ "itoa",
  "libc",
  "libdeflater",
  "memchr",
@@ -274,6 +275,7 @@ dependencies = [
  "tower-service",
  "tower-sessions",
  "tower_governor",
+ "zmij",
 ]
 
 [[package]]
