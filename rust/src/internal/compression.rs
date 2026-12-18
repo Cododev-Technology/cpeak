@@ -499,7 +499,7 @@ fn igzip(buffer: &[u8], level: u32) -> Option<Vec<u8>> {
 
     thread_local! {
         static IGZIP: RefCell<Igzip> = RefCell::new(Igzip {
-            stream: Box::new(MaybeUninit::uninit()),
+            stream: Box::new(MaybeUninit::zeroed()),
             level_buffer: Vec::new(),
         });
     }
@@ -527,7 +527,8 @@ fn igzip(buffer: &[u8], level: u32) -> Option<Vec<u8>> {
         if level_buffer.len() < level_buffer_size {
             *level_buffer = vec![0; level_buffer_size];
         }
-        // SAFETY: init fills in the stream; the pointers we set point to buffers that live
+        // SAFETY: the stream starts zeroed (all fields are integers, arrays or raw pointers).
+        // ISA-L initializes its stateless fields; the pointers we set point to buffers that live
         // until isal_deflate_stateless returns, with the sizes given
         unsafe {
             isal::isal_deflate_stateless_init(stream.as_mut_ptr());
