@@ -35,6 +35,8 @@ serde_json = "1"
 sonic-rs = "0.5"
 memchr = "2"
 mimalloc = { version = "0.1", default-features = false, optional = true }
+# mimalloc's C functions, called directly (see internal/allocator.rs)
+libmimalloc-sys = { version = "0.1", default-features = false, optional = true }
 # zlib-rs: a pure Rust zlib that compresses faster than flate2's default backend
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 brotli = "8"
@@ -49,7 +51,14 @@ hmac = "0.12"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 getrandom = "0.3"
 httpdate = "1"
+# The parser of the request heads (the one hyper uses)
+httparse = "1"
+itoa = "1"
+# The float formatting serde_json uses, so res.json() writes the same floats
+zmij = "1"
 regex = "1"
+# ISA-L's gzip (igzip), for the `isal` feature
+isal-sys = { version = "0.5", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -60,7 +69,7 @@ default = ["mimalloc", "preserve_order"]
 # req.headers, parsing a JSON body, ...) allocates memory, and mimalloc does that a lot faster
 # than the system allocator, especially with many threads. Only one allocator can be set per
 # program, so turn this off (default-features = false) if your app sets its own #[global_allocator].
-mimalloc = ["dep:mimalloc"]
+mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
 # Keep the keys of a JSON object in the order they were added, like JavaScript does:
 # json!({ "zebra": 1, "apple": 2 }) is sent as {"zebra":1,"apple":2}, and req.body has its keys
 # in the order the client sent them. Without it, they are sorted by name.
@@ -69,6 +78,11 @@ preserve_order = ["serde_json/preserve_order"]
 # look for it there (like tower_governor's default key extractor). Off by default, since it
 # compiles a part of axum.
 axum = ["dep:axum"]
+# gzip at levels 1 and 2 with Intel's ISA-L (igzip, its levels 1 and 2) instead of libdeflate,
+# for a body in memory: for a typical JSON response, less work for about the same size (level
+# 2 takes as long as level 1). ISA-L is C and assembly, so building it takes nasm, autoconf,
+# automake and libtool.
+isal = ["dep:isal-sys"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
