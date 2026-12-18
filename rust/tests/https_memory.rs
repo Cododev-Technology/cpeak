@@ -95,6 +95,22 @@ fn memory() -> usize {
     kilobytes * 1024
 }
 
+// The memory once it stops changing. The server's worker threads (one per core) are still starting
+// when the port is known, and on a machine with many cores what they take adds up to more than
+// what we look for.
+fn settled_memory() -> usize {
+    let mut last = memory();
+    for _ in 0..50 {
+        std::thread::sleep(Duration::from_millis(200));
+        let now = memory();
+        if now.abs_diff(last) < MB / 4 {
+            return now;
+        }
+        last = now;
+    }
+    last
+}
+
 // Made once and shared by the responses, so what grows is what the connection adds
 fn body() -> bytes::Bytes {
     static BODY: OnceLock<bytes::Bytes> = OnceLock::new();
@@ -116,7 +132,7 @@ fn should_not_keep_an_encrypted_copy_of_a_big_response() {
         app
     });
 
-    let before = memory();
+    let before = settled_memory();
     let mut connection = connect(port);
     connection
         .write_all(b"GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n")
