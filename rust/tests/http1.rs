@@ -2,6 +2,11 @@
 //
 // The ways it could go wrong, and the test for each:
 // - pipelined requests (sent without waiting) get all their responses, in order: pipelining
+// - a response goes out while the next pipelined request is still running: pipelining_a_slow_one
+// - a handler that keeps going after res.end() holds back neither its response nor the next
+//   request: handler_that_keeps_going
+// - a handler that reads the body after its response gets all of it, and its end:
+//   body_after_the_response
 // - a body that comes in pieces, after the head, is read whole: body_in_pieces
 // - a chunked body (with an extension and trailers, even one byte at a time) is read whole:
 //   chunked_body, chunked_body_byte_by_byte
@@ -58,6 +63,9 @@ use http_body_util::BodyExt;
 // A handler got an error instead of the body, when its client was gone
 static STOPPED_READING: AtomicBool = AtomicBool::new(false);
 
+// A handler read all of a body after its response, and found its end
+static READ_LATER: AtomicBool = AtomicBool::new(false);
+
 // Waits until `flag` is set, for 5 seconds at most
 fn is_set(flag: &AtomicBool) -> bool {
     let start = Instant::now();
@@ -70,6 +78,9 @@ fn is_set(flag: &AtomicBool) -> bool {
     true
 }
 
+// How long the slow handlers take. What shouldn't wait for them has to take less than half.
+const SLOW: Duration = Duration::from_secs(2);
+
 fn app() -> Cpeak {
     let mut server = cpeak();
 
@@ -78,6 +89,26 @@ fn app() -> Cpeak {
     });
     server.route("head", "/hello", async |_req, res| {
         res.set_header("Content-Type", "text/plain").end("hello")
+    });
+
+    // Keeps going for a while after its response, and takes a while before it
+    server.route("get", "/keeps-going", async |_req, res| {
+        res.end("sent")?;
+        tokio::time::sleep(SLOW).await;
+        Ok(())
+    });
+    server.route("get", "/slow", async |_req, res| {
+        tokio::time::sleep(SLOW).await;
+        res.end("slow")
+    });
+    server.route("post", "/read-later", async |req, res| {
+        res.end("sent")?;
+        let mut body = Vec::new();
+        while let Some(chunk) = req.chunk().await? {
+            body.extend_from_slice(&chunk);
+        }
+        READ_LATER.store(body == b"helloworld", Ordering::SeqCst);
+        Ok(())
     });
 
     // The body, back as it came
@@ -284,6 +315,44 @@ fn pipelining() {
         assert_eq!(body, "hello");
     }
     assert_eq!(read_response(&mut stream).1, "last");
+}
+
+#[test]
+fn pipelining_a_slow_one() {
+    let mut stream = connect();
+    let start = Instant::now();
+    stream
+        .write_all(b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\nGET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    assert_eq!(read_response(&mut stream).1, "hello");
+    assert!(start.elapsed() < SLOW / 2, "{:?}", start.elapsed());
+    assert_eq!(read_response(&mut stream).1, "slow");
+}
+
+#[test]
+fn handler_that_keeps_going() {
+    let mut stream = connect();
+    let start = Instant::now();
+    for _ in 0..2 {
+        stream
+            .write_all(b"GET /keeps-going HTTP/1.1\r\nHost: x\r\n\r\n")
+            .unwrap();
+        assert_eq!(read_response(&mut stream).1, "sent");
+    }
+    assert!(start.elapsed() < SLOW / 2, "{:?}", start.elapsed());
+}
+
+#[test]
+fn body_after_the_response() {
+    let mut stream = connect();
+    stream
+        .write_all(b"POST /read-later HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nhello")
+        .unwrap();
+    assert_eq!(read_response(&mut stream).1, "sent");
+    // The handler is waiting for the rest by now
+    std::thread::sleep(Duration::from_millis(50));
+    stream.write_all(b"world").unwrap();
+    assert!(is_set(&READ_LATER), "the handler is still waiting");
 }
 
 #[test]

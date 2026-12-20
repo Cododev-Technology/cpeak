@@ -811,6 +811,11 @@ impl<T: Read + Write + Unpin> Connection<T> {
                 }
                 match self.poll_request(cx) {
                     Poll::Pending => {
+                        // Never wait with something unsent: the response to the request before
+                        // this one (pipelining), or this one's while its body still comes in
+                        if let Poll::Ready(Err(_)) = self.poll_flush(cx) {
+                            return Poll::Ready(End::Closed);
+                        }
                         // A client has as long to send a body that nobody wants as it has to send
                         // a head (and both together, when its next request comes after the body).
                         // Not closed right away, since closing while the client still sends can
@@ -1131,6 +1136,16 @@ impl<T: Read + Write + Unpin> Connection<T> {
                     Poll::Ready(Ok(())) => {}
                     Poll::Ready(Err(())) => return Poll::Ready(Err(())),
                     Poll::Pending => {}
+                }
+            }
+
+            // All of the response is written, and the handlers keep going (after res.end()):
+            // they do so in a task of their own, and the connection moves on. Not by dropping
+            // the Handling: that's for a client that left, and the slot, which the next request
+            // uses too, would take no more responses.
+            if matches!(self.out, Out::Done) {
+                if let Some(mut handling) = self.handling.take() {
+                    handling.detach();
                 }
             }
 

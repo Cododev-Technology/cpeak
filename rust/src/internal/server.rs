@@ -1496,7 +1496,7 @@ pub(crate) struct Handling(
 );
 
 impl Handling {
-    fn detach(&mut self) {
+    pub(crate) fn detach(&mut self) {
         if let Some(handling) = self.0.take() {
             tokio::task::spawn_local(handling);
         }
