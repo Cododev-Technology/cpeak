@@ -426,6 +426,13 @@ fn compress_buffer(
 // worker thread keeps one compressor (for the level it used last), so a response doesn't
 // have to set one up.
 fn deflate_in_one_go(buffer: &[u8], level: Option<u32>, gzip: bool) -> io::Result<Vec<u8>> {
+    #[cfg(feature = "isal")]
+    if let (true, Some(level @ (1 | 2))) = (gzip, level) {
+        if let Some(compressed) = igzip(buffer, level) {
+            return Ok(compressed);
+        }
+    }
+
     use std::cell::RefCell;
 
     use libdeflater::{CompressionLvl, Compressor};
@@ -462,6 +469,89 @@ fn deflate_in_one_go(buffer: &[u8], level: Option<u32>, gzip: bool) -> io::Resul
         compressed.truncate(written);
         Ok(compressed)
     })
+}
+
+// ISA-L counts the bytes of its buffers in 32 bits. A bigger size would wrap around, and the body
+// would be cut short without an error.
+#[cfg(feature = "isal")]
+fn fits_isal(size: usize) -> bool {
+    u32::try_from(size).is_ok()
+}
+
+// gzip at level 1 or 2 with ISA-L's levels 1 and 2 (the `isal` feature). None if it fails, and
+// libdeflate does it. ISA-L's level 2 takes as long as its level 1 on a body of a few KB, and
+// makes it about 1.5% smaller (for a JSON response of 4 to 8KB).
+//
+// ISA-L's stream and the buffer for its hash tables (84KB for level 1, 132KB for level 2) are
+// made once per worker thread, when it first compresses, and reused: making them for every
+// response (as the isal-rs crate does) costs more than ISA-L saves.
+#[cfg(feature = "isal")]
+fn igzip(buffer: &[u8], level: u32) -> Option<Vec<u8>> {
+    use std::cell::RefCell;
+    use std::mem::MaybeUninit;
+
+    use isal_sys::igzip_lib as isal;
+
+    struct Igzip {
+        stream: Box<MaybeUninit<isal::isal_zstream>>,
+        level_buffer: Vec<u8>,
+    }
+
+    thread_local! {
+        static IGZIP: RefCell<Igzip> = RefCell::new(Igzip {
+            stream: Box::new(MaybeUninit::zeroed()),
+            level_buffer: Vec::new(),
+        });
+    }
+
+    let level_buffer_size = match level {
+        1 => isal::ISAL_DEF_LVL1_SMALL,
+        _ => isal::ISAL_DEF_LVL2_SMALL,
+    } as usize;
+
+    // Room for a body that doesn't compress (stored blocks), and for the gzip header and trailer
+    let room = buffer.len() + buffer.len() / 8 + 1024;
+    if !fits_isal(room) {
+        return None;
+    }
+    let mut compressed = vec![0u8; room];
+    let written = IGZIP.try_with(|igzip| {
+        let mut igzip = igzip.try_borrow_mut().ok()?;
+        let Igzip {
+            stream,
+            level_buffer,
+        } = &mut *igzip;
+        // Grows once, to the biggest level this thread used. ISA-L is told the size of the
+        // level's own buffer (it sizes its hash tables by it), so the rest of a bigger one
+        // goes unused.
+        if level_buffer.len() < level_buffer_size {
+            *level_buffer = vec![0; level_buffer_size];
+        }
+        // SAFETY: the stream starts zeroed (all fields are integers, arrays or raw pointers).
+        // ISA-L initializes its stateless fields; the pointers we set point to buffers that live
+        // until isal_deflate_stateless returns, with the sizes given
+        unsafe {
+            isal::isal_deflate_stateless_init(stream.as_mut_ptr());
+            let stream = stream.assume_init_mut();
+            stream.level = level;
+            stream.level_buf = level_buffer.as_mut_ptr();
+            stream.level_buf_size = level_buffer_size as _;
+            stream.gzip_flag = isal::IGZIP_GZIP as _;
+            stream.end_of_stream = 1;
+            stream.flush = isal::NO_FLUSH as _;
+            stream.next_in = buffer.as_ptr() as *mut _;
+            stream.avail_in = buffer.len() as _;
+            stream.next_out = compressed.as_mut_ptr();
+            stream.avail_out = compressed.len() as _;
+            if isal::isal_deflate_stateless(stream) != isal::COMP_OK as i32 {
+                return None;
+            }
+            Some(stream.total_out as usize)
+        }
+    });
+    let written = written.ok().flatten()?;
+    compressed.truncate(written);
+    Some(compressed)
 }
 
 // Pipes a readable stream into the response, respecting backpressure
@@ -563,5 +653,36 @@ impl ChunkSource for ReaderSource {
             }
             Ok(Some(buffer.freeze()))
         })
+    }
+}
+
+// Tested here and not through a server: libdeflate takes over when ISA-L fails, so a response
+// looks the same when ISA-L never works
+#[cfg(all(test, feature = "isal"))]
+mod tests {
+    use std::io::Read;
+
+    use super::{fits_isal, igzip};
+
+    #[test]
+    fn isal_compresses_the_body_itself() {
+        let text = r#"{"id":17,"name":"Alpha Widget","total":14760},"#;
+        for level in [1, 2] {
+            for size in [0, 1, 1100, 9000, 65_000] {
+                let body: Vec<u8> = text.bytes().cycle().take(size).collect();
+                let compressed = igzip(&body, level).expect("ISA-L didn't compress it");
+                let mut decoded = Vec::new();
+                flate2::read::GzDecoder::new(&compressed[..])
+                    .read_to_end(&mut decoded)
+                    .unwrap();
+                assert!(decoded == body, "{size} bytes at level {level}");
+            }
+        }
+    }
+
+    #[test]
+    fn bodies_that_isal_cannot_count_are_left_to_libdeflate() {
+        assert!(fits_isal(u32::MAX as usize));
+        assert!(!fits_isal(u32::MAX as usize + 1));
     }
 }

@@ -37,9 +37,11 @@ use tokio::sync::{mpsc, watch};
 
 use crate::internal::body::{HttpResponseBody, RequestBody};
 use crate::internal::event_loop;
+use crate::internal::h1;
 use crate::internal::log;
 use crate::internal::shutdown;
 use crate::internal::socket;
+use crate::internal::string_maps;
 use crate::internal::timers;
 use crate::internal::tls;
 use crate::internal::types::ResolvedCompressionConfig;
@@ -131,7 +133,7 @@ impl BodyStream {
         }
     }
 
-    fn poll_next(&self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Bytes>>> {
+    pub(crate) fn poll_next(&self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Bytes>>> {
         let mut state = self.state.borrow_mut();
         if let Some(chunk) = state.chunks.pop_front() {
             state.queued_bytes -= chunk.len();
@@ -212,7 +214,7 @@ impl BodyStream {
 
 // Where the status line and the headers wait for hyper, once the handlers send them.
 // hyper handles one request at a time on a connection, so each connection needs just one.
-struct ResponseSlot {
+pub(crate) struct ResponseSlot {
     response: RefCell<Option<Response<ResponseBody>>>,
     // The response was destroyed before its head was sent
     destroyed: Cell<bool>,
@@ -222,14 +224,14 @@ struct ResponseSlot {
     waiting: RefCell<Option<Waker>>,
     // The handlers are running as part of hyper's own turn right now (see serve()). hyper
     // looks for the head as soon as they return, so there's no need to wake it up for it.
-    in_hypers_turn: Cell<bool>,
+    pub(crate) in_hypers_turn: Cell<bool>,
     // The connection's socket, told when a 101 Switching Protocols goes out (see SharedSocket).
     // None when a tower layer captures the response.
     upgraded: Option<Arc<dyn UpgradeFlag>>,
 }
 
 impl ResponseSlot {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             response: RefCell::new(None),
             destroyed: Cell::new(false),
@@ -283,7 +285,10 @@ impl ResponseSlot {
         }
     }
 
-    fn poll_response(&self, cx: &mut Context<'_>) -> Poll<io::Result<Response<ResponseBody>>> {
+    pub(crate) fn poll_response(
+        &self,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<Response<ResponseBody>>> {
         if let Some(response) = self.response.borrow_mut().take() {
             return Poll::Ready(Ok(response));
         }
@@ -299,7 +304,7 @@ impl ResponseSlot {
     }
 }
 
-fn set_waker(slot: &mut Option<Waker>, cx: &Context<'_>) {
+pub(crate) fn set_waker(slot: &mut Option<Waker>, cx: &Context<'_>) {
     match slot {
         Some(waker) if waker.will_wake(cx.waker()) => {}
         _ => *slot = Some(cx.waker().clone()),
@@ -757,18 +762,36 @@ async fn until_closed(closed: &mut watch::Receiver<bool>) {
     }
 }
 
+// How long a connection gets to send the head of a request, idle time between two requests
+// included (like hyper's header_read_timeout, which this replaces on our own connections)
+pub(crate) const HEAD_TIMEOUT_SECONDS: u32 = 30;
+
+// A connection, as its worker keeps track of it
+#[derive(Default)]
+pub(crate) struct ConnectionSlot {
+    // Woken up when the server starts closing, or when the connection took too long
+    waker: Option<Waker>,
+    // When (in the worker's seconds, see Worker::now) the connection started waiting for the
+    // head of a request. 0 while it isn't waiting for one.
+    waiting_since: u32,
+    expired: bool,
+}
+
 // What a worker shares with its connections. It never leaves the worker's thread.
-struct Worker {
-    app: Arc<Cpeak>,
+pub(crate) struct Worker {
+    pub(crate) app: Arc<Cpeak>,
     // res.compression, one copy per worker, so the requests don't all bump the same counter
     compression: Option<Rc<ResolvedCompressionConfig>>,
     // There is a cpeak::log_requests(), so the requests need the time they came in
     log_requests: bool,
-    closing: Cell<bool>,
+    pub(crate) closing: Cell<bool>,
     // For cpeak::closing() on this worker's thread
     closing_signal: watch::Sender<bool>,
-    // The connections to wake up once the server starts closing (by connection id)
-    connections: RefCell<Vec<Option<Waker>>>,
+    // The connections, by connection id
+    connections: RefCell<Vec<ConnectionSlot>>,
+    // Seconds since the worker started, plus one. A task of the worker ticks it (see
+    // watch_connections), so the connections can tell how long they waited without a system call.
+    now: Cell<u32>,
     free_ids: RefCell<Vec<usize>>,
     // How many connections are open, and who waits for them all to close
     open: Cell<usize>,
@@ -789,6 +812,7 @@ impl Worker {
             closing: Cell::new(false),
             closing_signal,
             connections: RefCell::new(Vec::new()),
+            now: Cell::new(1),
             free_ids: RefCell::new(Vec::new()),
             open: Cell::new(0),
             all_closed: RefCell::new(None),
@@ -807,20 +831,36 @@ impl Worker {
         .await
     }
 
-    fn add_connection(&self) -> usize {
+    pub(crate) fn add_connection(&self) -> usize {
         self.open.set(self.open.get() + 1);
         let mut connections = self.connections.borrow_mut();
         match self.free_ids.borrow_mut().pop() {
             Some(id) => id,
             None => {
-                connections.push(None);
+                connections.push(ConnectionSlot::default());
                 connections.len() - 1
             }
         }
     }
 
-    fn remove_connection(&self, id: usize) {
-        self.connections.borrow_mut()[id] = None;
+    // The connection waits for (more of) the head of a request. True once it waited too long.
+    pub(crate) fn waiting_for_head(&self, id: usize, cx: &Context<'_>) -> bool {
+        let mut connections = self.connections.borrow_mut();
+        let slot = &mut connections[id];
+        if slot.waiting_since == 0 {
+            slot.waiting_since = self.now.get();
+        }
+        set_waker(&mut slot.waker, cx);
+        slot.expired
+    }
+
+    // The connection has the head of its request
+    pub(crate) fn got_head(&self, id: usize) {
+        self.connections.borrow_mut()[id].waiting_since = 0;
+    }
+
+    pub(crate) fn remove_connection(&self, id: usize) {
+        self.connections.borrow_mut()[id] = ConnectionSlot::default();
         self.free_ids.borrow_mut().push(id);
         self.open.set(self.open.get() - 1);
         if self.open.get() == 0 {
@@ -837,9 +877,24 @@ impl Worker {
         if let Some(waiting) = self.all_closed.borrow_mut().take() {
             waiting.wake();
         }
-        for waker in self.connections.borrow_mut().iter_mut() {
-            if let Some(waker) = waker.take() {
+        for slot in self.connections.borrow_mut().iter_mut() {
+            if let Some(waker) = slot.waker.take() {
                 waker.wake();
+            }
+        }
+    }
+
+    // Once a second: close the connections that waited too long for the head of a request
+    fn tick(&self) {
+        h1::refresh_date();
+        let now = self.now.get() + 1;
+        self.now.set(now);
+        for slot in self.connections.borrow_mut().iter_mut() {
+            if slot.waiting_since != 0 && now - slot.waiting_since >= HEAD_TIMEOUT_SECONDS {
+                slot.expired = true;
+                if let Some(waker) = slot.waker.take() {
+                    waker.wake();
+                }
             }
         }
     }
@@ -858,7 +913,7 @@ impl Future for Closing<'_> {
         if self.worker.closing.get() {
             return Poll::Ready(());
         }
-        set_waker(&mut self.worker.connections.borrow_mut()[self.id], cx);
+        set_waker(&mut self.worker.connections.borrow_mut()[self.id].waker, cx);
         Poll::Pending
     }
 }
@@ -872,7 +927,6 @@ fn run_worker(app: Arc<Cpeak>, connections: Connections) {
     event_loop::mark_as_worker();
     // For cpeak::sleep()
     timers::start(&runtime);
-    keep_timer_driver_set(&runtime);
     // For cpeak::log() and the request lines
     if app.log.is_some() || log::logs_requests() {
         let logger = app.log.clone().unwrap_or_else(log::default_logger);
@@ -883,6 +937,7 @@ fn run_worker(app: Arc<Cpeak>, connections: Connections) {
     WORKER_CLOSING.with(|worker_closing| *worker_closing.borrow_mut() = Some(closing));
     let worker = Rc::new(Worker::new(app, closing_signal));
     let local = tokio::task::LocalSet::new();
+    local.spawn_local(watch_connections(worker.clone()));
 
     let accepting_worker = worker.clone();
     local.spawn_local(async move {
@@ -890,7 +945,21 @@ fn run_worker(app: Arc<Cpeak>, connections: Connections) {
         let serve = {
             let worker = worker.clone();
             move |stream, remote_address| {
-                tokio::task::spawn_local(serve_connection(worker.clone(), stream, remote_address));
+                // Each kind of connection in a task of its own size: a connection's task is
+                // as big as the state of what serves it, and the TLS one is bigger
+                if worker.app.https.is_some() {
+                    tokio::task::spawn_local(serve_tls_connection(
+                        worker.clone(),
+                        stream,
+                        remote_address,
+                    ));
+                } else {
+                    tokio::task::spawn_local(serve_connection(
+                        worker.clone(),
+                        stream,
+                        remote_address,
+                    ));
+                }
             }
         };
 
@@ -983,42 +1052,53 @@ impl Future for HeaderSleep {
 
 impl hyper::rt::Sleep for HeaderSleep {}
 
-// hyper gives every connection that waits for a request 30 seconds to send its headers, with a
-// tokio timer. When tokio gets a timer that is due before the moment its event loop planned
-// to wake up, it wakes the event loop up to plan again, and that is a system call. An event
-// loop that went to sleep without any timer has no such moment, so every one of those
-// timers costs that system call: one per request, whenever the handlers of all the requests
-// are waiting for something (a database, cpeak::sleep(), ...) while the event loop sleeps.
+// Ticks the worker's clock once a second, and closes the connections that waited too long for
+// the head of a request. One timer for all of them, instead of one per connection.
 //
-// This timer is always due sooner than hyper's, so the event loop always has a moment it
-// planned to wake up, and hyper's timers never move it. It wakes the worker up once every
-// 10 seconds, to do nothing.
-fn keep_timer_driver_set(runtime: &tokio::runtime::Runtime) {
-    runtime.spawn(async {
-        loop {
-            tokio::time::sleep(Duration::from_secs(10)).await;
+// It also keeps a timer set on the event loop at all times. When tokio gets a timer that is due
+// before the moment its event loop planned to wake up, it wakes the event loop up to plan again,
+// and that is a system call. With this one always due within a second, the timers of hyper (on
+// the connections it serves) and of the handlers never move that moment.
+async fn watch_connections(worker: Rc<Worker>) {
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        if worker.closing.get() && worker.open.get() == 0 {
+            return;
         }
-    });
+        worker.tick();
+    }
 }
 
 async fn serve_connection(worker: Rc<Worker>, stream: StdTcpStream, remote_address: SocketAddr) {
     let Ok(socket) = socket::Socket::new(stream) else {
         return;
     };
-
-    if let Some(https) = &worker.app.https {
-        // An HTTPS server: hyper reads and writes through the TLS layer
-        if let Ok(socket) = tls::TlsSocket::new(socket, https) {
-            serve_requests(worker, socket, remote_address).await;
-        }
-        return;
-    }
-
-    serve_requests(worker, socket, remote_address).await;
+    h1::serve(worker, socket, remote_address).await;
 }
 
-// Serves the requests of a connection, one after the other, until it closes or is upgraded
-async fn serve_requests<T>(worker: Rc<Worker>, socket: T, remote_address: SocketAddr)
+// An HTTPS server's connection: it reads and writes through the TLS layer
+async fn serve_tls_connection(
+    worker: Rc<Worker>,
+    stream: StdTcpStream,
+    remote_address: SocketAddr,
+) {
+    let Some(https) = worker.app.https.as_ref() else {
+        return;
+    };
+    let Ok(socket) = socket::Socket::new(stream) else {
+        return;
+    };
+    let Ok(socket) = tls::TlsSocket::new(socket, https) else {
+        return;
+    };
+    h1::serve(worker, socket, remote_address).await;
+}
+
+// Serves the requests of a connection with hyper, one after the other, until it closes or is
+// upgraded. Our own connection (h1.rs) hands a connection over to it for an upgrade.
+pub(crate) async fn serve_requests<T>(worker: Rc<Worker>, socket: T, remote_address: SocketAddr)
 where
     T: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
@@ -1289,8 +1369,6 @@ fn start_request(
     request: Request<Incoming>,
     remote_address: SocketAddr,
 ) -> Pin<Box<dyn Future<Output = ()>>> {
-    slot.reset();
-
     let (parts, incoming) = request.into_parts();
     let url = request_url(&parts.uri);
     let mut headers = parts.headers;
@@ -1306,6 +1384,29 @@ fn start_request(
     // Including hyper's upgrade handle, for WebSockets
     *http.extensions_mut() = parts.extensions;
 
+    handle_request(
+        worker,
+        slot,
+        http,
+        url,
+        accept_encoding,
+        remote_address,
+        true,
+    )
+}
+
+// The handlers of a request, from its parts. The URL is the path and the query string, as the
+// client sent them.
+pub(crate) fn handle_request(
+    worker: &Rc<Worker>,
+    slot: &Rc<ResponseSlot>,
+    http: http::Request<RequestBody>,
+    url: String,
+    accept_encoding: String,
+    remote_address: SocketAddr,
+    discard_unread_body: bool,
+) -> Pin<Box<dyn Future<Output = ()>>> {
+    slot.reset();
     let mut req = CpeakRequest::new(http, url, remote_address);
     let mut res = CpeakResponse::new(ResponseSender::new(slot.clone()), &req, accept_encoding);
     res.compression = worker.compression.clone();
@@ -1322,13 +1423,21 @@ fn start_request(
         // Like Node.js does once the response is finished, read and throw away whatever is left
         // of the request body (if your handlers didn't read it), so the connection can be reused
         // for the next request. We only do it up to a limit, and close the connection after that.
+        // This is for hyper's connections: ours does it once the body is dropped, and can tell
+        // that way that nobody wants it.
         let mut discarded = 0;
-        while discarded <= MAX_DISCARDED_BODY {
+        while discard_unread_body && discarded <= MAX_DISCARDED_BODY {
             match req.chunk().await {
                 Ok(Some(chunk)) => discarded += chunk.len(),
                 _ => break,
             }
         }
+
+        // The maps of the query string and of the route parameters, with their strings, go
+        // back to the worker for the next request (see string_maps)
+        string_maps::give_back(std::mem::take(&mut req.query));
+        string_maps::give_back(std::mem::take(&mut req.params));
+        string_maps::give_back_string(req.take_url());
     })
 }
 
@@ -1381,7 +1490,10 @@ impl Drop for InHypersTurn<'_> {
 // The handlers of a request while they run as part of the connection. If hyper drops them before
 // they're done (the client went away), they still get to finish in a task of their own, just like
 // a request handler in Node.js runs to the end even when the client is gone.
-struct Handling(Option<Pin<Box<dyn Future<Output = ()>>>>, Rc<ResponseSlot>);
+pub(crate) struct Handling(
+    pub(crate) Option<Pin<Box<dyn Future<Output = ()>>>>,
+    pub(crate) Rc<ResponseSlot>,
+);
 
 impl Handling {
     fn detach(&mut self) {

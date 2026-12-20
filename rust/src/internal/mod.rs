@@ -1,9 +1,12 @@
+#[cfg(feature = "mimalloc")]
+pub(crate) mod allocator;
 pub(crate) mod body;
 pub(crate) mod compression;
 pub(crate) mod crypto;
 pub(crate) mod errors;
 pub(crate) mod event_loop;
 pub(crate) mod files;
+pub(crate) mod h1;
 pub(crate) mod header_maps;
 pub(crate) mod json;
 pub(crate) mod json_writer;
@@ -13,6 +16,7 @@ pub(crate) mod router;
 pub(crate) mod server;
 pub(crate) mod shutdown;
 pub(crate) mod socket;
+pub(crate) mod string_maps;
 pub(crate) mod timers;
 pub(crate) mod tls;
 pub(crate) mod tower;

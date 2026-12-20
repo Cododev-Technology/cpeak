@@ -14,6 +14,11 @@ pub struct CpeakOptions {
     pub mime_types: StringMap,
     // Serve the app over HTTPS, with this key and certificate
     pub https: Option<HttpsOptions>,
+    // Over HTTPS, use AES-128-GCM whenever the client offers it, instead of the cipher the
+    // client prefers (OpenSSL clients ask for AES-256-GCM first). AES-128 takes about a third
+    // less work and is just as safe in practice. Leave it off for clients without AES in their
+    // hardware (some phones), which ask for ChaCha20 first and are faster with it.
+    pub https_prefer_aes_128: bool,
     // How many threads cpeak::spawn() runs things on (4 if you leave it out)
     pub background_threads: Option<usize>,
     // Where cpeak::log() and cpeak::log_requests() write
